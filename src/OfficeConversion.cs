@@ -15,12 +15,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
     {
         private readonly string source,temp,processName;
         private readonly bool word;
-        private readonly bool fixedLayout;
-        internal FixedSelection LayoutSelection { get; private set; }
         private readonly object gate=new object();
         private readonly TaskCompletionSource<string> result=new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource<bool> finished=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal Task Finished {get{return finished.Task;}}
         private Process owned;
         private DateTime start;
         private string stopped;
@@ -31,10 +27,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
         public OfficeConversion(string path){
             source=Path.GetFullPath(path);word=Path.GetExtension(Target(source))==".docx";processName=word?"WINWORD":"EXCEL";
             temp=Path.Combine(Path.GetDirectoryName(source),"~$QL-"+Guid.NewGuid().ToString("N")+Path.GetExtension(Target(source)));
-        }
-        internal OfficeConversion(string path,string sessionFolder){
-            source=Path.GetFullPath(path);word=true;fixedLayout=true;processName="WINWORD";
-            temp=Path.Combine(sessionFolder,"layout.xps");
         }
         public Task<string> Start()
         {
@@ -100,12 +92,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
                     app.DisplayAlerts=0;phase="只读打开 Word 文档";
                     file=collection.Open(FileName:source,ConfirmConversions:false,ReadOnly:true,AddToRecentFiles:false,PasswordDocument:noPassword,WritePasswordDocument:noPassword,Visible:false,OpenAndRepair:false,NoEncodingDialog:true);
                     Check();
-                    if(fixedLayout){
-                        phase="生成 Word 固定版式";
-                        file.ExportAsFixedFormat(OutputFileName:temp,ExportFormat:18,OpenAfterExport:false,Item:0,DocStructureTags:true);
-                        dynamic story=file.Content;
-                        try{LayoutSelection=new FixedSelection((string)story.Text);}finally{Release((object)story);}
-                    }else{phase="保存 DOCX";file.SaveAs2(FileName:temp,FileFormat:12,AddToRecentFiles:false);}
+                    phase="保存 DOCX";file.SaveAs2(FileName:temp,FileFormat:12,AddToRecentFiles:false);
                 }else{
                     app.DisplayAlerts=false;app.EnableEvents=false;app.AskToUpdateLinks=false;
                     phase="只读打开 XLS";file=collection.Open(Filename:source,UpdateLinks:0,ReadOnly:true,Password:noPassword,WriteResPassword:noPassword,IgnoreReadOnlyRecommended:true,Notify:false,AddToMru:false,CorruptLoad:0);
@@ -140,13 +127,13 @@ namespace QuickLook.Plugin.PatentDocxViewer
         private void Run()
         {
             try{
-                if(!fixedLayout)StorageInfo.ValidateLegacyContainer(source,word);
+                StorageInfo.ValidateLegacyContainer(source,word);
                 // Reserve a unique staging name and verify write access before starting Office.
                 lock(gate){Check();using(File.Open(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){}ownsStage=true;}
                 Convert();Check();
-                if(!fixedLayout)Validate(temp,word);
+                Validate(temp,word);
                 lock(gate){
-                    Check();string output=fixedLayout?temp:Publish(temp,Target(source));
+                    Check();string output=Publish(temp,Target(source));
                     ownsStage=false;published=true;result.TrySetResult(output);
                 }
             }catch(Exception ex){result.TrySetException(ex);}
@@ -156,7 +143,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 try{if(p!=null && !p.WaitForExit(1500))lock(gate)KillOwned();}catch(InvalidOperationException){}
                 lock(gate){if(owned!=null)owned.Dispose();owned=null;}
                 if(ownsStage)for(int i=0;i<8;i++)try{if(File.Exists(temp))File.Delete(temp);break;}catch(IOException){Thread.Sleep(125);}catch(UnauthorizedAccessException){break;}
-                finished.TrySetResult(true);
             }
         }
     }

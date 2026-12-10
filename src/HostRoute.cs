@@ -58,7 +58,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 var pm=type.Assembly.GetType("QuickLook.PluginManager",true);
                 var matcher=pm.GetMethod("GetInstance",Members).Invoke(null,null);
                 var viewer=(IViewer)pm.GetMethod("FindMatch",Members).Invoke(matcher,new object[]{output});
-                var patent=viewer as Plugin;if(patent!=null && created)patent.ForcePerspective=true;
                 var begin=type.GetMethod("BeginShow",Members);var unload=type.GetMethod("UnloadPlugin",Members);
                 Action<string,ExceptionDispatchInfo> failed=(f,ex)=>MessageBox.Show(window,(created?"已保存：":"文件：")+output+"\n预览失败："+ex.SourceException.Message,"预览");
                 if(!pinned)managerType.GetField("_invokedPath",Members).SetValue(manager,output);
