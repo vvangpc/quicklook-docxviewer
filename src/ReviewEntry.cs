@@ -1,14 +1,31 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Text;
 
 namespace QuickLook.Plugin.PatentDocxViewer
 {
-    internal sealed class ReviewEntry
+    internal sealed class ReviewEntry : INotifyPropertyChanged
     {
         private const int PreviewLength = 72;
         private readonly ReviewManuscript manuscript;
         private string preview;
+        private bool related;
+
+        public event PropertyChangedEventHandler PropertyChanged;
+        public bool Related
+        {
+            get { return related; }
+            internal set
+            {
+                if (related == value) return;
+                related = value;
+                var changed = PropertyChanged;
+                if (changed != null) changed(this, new PropertyChangedEventArgs("Related"));
+            }
+        }
+
+        internal string Hover() { return ReviewText.Hover(manuscript, Point); }
 
         internal ReviewEntry(ReviewManuscript manuscript, int index)
         {
@@ -19,14 +36,13 @@ namespace QuickLook.Plugin.PatentDocxViewer
         public int Index { get; private set; }
         private ReviewPoint Point { get { return manuscript.Points[Index]; } }
 
-        public string Label
+        public string Label { get { return Describe(Point); } }
+
+        internal static string Describe(ReviewPoint point)
         {
-            get
-            {
-                var point = Point;
-                return string.IsNullOrWhiteSpace(point.Author) ? KindName(point.Kind)
-                    : KindName(point.Kind) + " · " + point.Author;
-            }
+            string label = KindName(point.Kind);
+            if (point.Resolved) label += "（已解决）";
+            return string.IsNullOrWhiteSpace(point.Author) ? label : label + " · " + point.Author;
         }
 
         public string Preview { get { return preview ?? (preview = BuildPreview()); } }
@@ -63,25 +79,10 @@ namespace QuickLook.Plugin.PatentDocxViewer
                     ? before + "〔此处有删除〕" + after : location + " · 此处有删除";
             }
 
-            // Word can split one insertion into several formatted runs. Bound it at the
-            // next revision so adjacent edits in the same sentence get distinct excerpts.
-            int end = runs.Count;
-            int low = Index + 1, high = manuscript.Points.Count;
-            while (low < high)
-            {
-                int middle = low + (high - low) / 2;
-                var next = manuscript.Points[middle];
-                if (next.Paragraph == point.Paragraph && next.Run == point.Run) low = middle + 1;
-                else high = middle;
-            }
-            if (low < manuscript.Points.Count && manuscript.Points[low].Paragraph == point.Paragraph)
-                end = manuscript.Points[low].Run;
-            for (int i = point.Run; i < end && text.Length <= PreviewLength; i++)
-            {
-                var run = runs[i];
-                if (i > point.Run && !run.Changed) break;
-                Append(text, run.Text);
-            }
+            if (point.EndParagraph >= point.Paragraph)
+                Append(text, ReviewText.Range(manuscript, point, PreviewLength + 1));
+            else if (point.Kind == "format" && point.Run < runs.Count)
+                Append(text, runs[point.Run].Text);
             return text.Length > 0 ? Finish(text) : location;
         }
 

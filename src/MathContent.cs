@@ -6,6 +6,32 @@ namespace QuickLook.Plugin.PatentDocxViewer
     internal static class MathContent
     {
         private static readonly XNamespace M = Package.M;
+        private static readonly XNamespace W = Package.W;
+
+        private static bool MathChange(XElement node)
+        {
+            return ReviewMarkup.IsRemoved(node) || node.Name == W + "ins" || node.Name == W + "moveTo"
+                || node.Name == W + "delText";
+        }
+
+        internal static string RevisionText(XElement formula, bool original = false)
+        {
+            // Restore the selected OMML tree first: tracked wrappers can surround the
+            // numerator or the exponent itself, where OMML requires a direct child.
+            if (!formula.Descendants().Any(MathChange)) return LinearText(formula);
+            var result = new XElement(formula);
+            foreach (var mark in result.Descendants().Where(MathChange).Reverse().ToList())
+            {
+                if (mark.Name == W + "delText")
+                {
+                    if (original) mark.Name = W + "t";
+                    else mark.Remove();
+                }
+                else if (ReviewMarkup.IsRemoved(mark) != original) mark.Remove();
+                else mark.ReplaceWith(mark.Nodes().ToList());
+            }
+            return LinearText(result);
+        }
 
         private static string Property(XElement owner, string name, string fallback)
         {

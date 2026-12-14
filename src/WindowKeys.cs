@@ -7,8 +7,7 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 namespace QuickLook.Plugin.PatentDocxViewer
 {
-    // Only commands for the foreground preview are intercepted. Printable input and Ctrl+C
-    // normally flow directly to the focused native control or Chromium.
+    // Only commands for the foreground preview are intercepted.
     internal sealed class WindowKeys : IDisposable
     {
         private delegate IntPtr Hook(int code,IntPtr message,IntPtr data);
@@ -35,27 +34,62 @@ namespace QuickLook.Plugin.PatentDocxViewer
         }
         private IntPtr ProcessKey(int code,IntPtr msg,IntPtr data)
         {
-            if(code>=0 && GetForegroundWindow()==hwnd && surface.IsVisible) {
-                int key=Marshal.ReadInt32(data);
-                if(msg.ToInt32()==0x101 || msg.ToInt32()==0x105) {
-                    if(pressed.Remove(key)){
-                        Action release;if(onRelease.TryGetValue(key,out release)){onRelease.Remove(key);surface.Dispatcher.BeginInvoke(release,DispatcherPriority.Input);}
-                        return new IntPtr(1);
-                    }
-                } else {
-                    Action a=command(key,GetAsyncKeyState(17)<0,GetAsyncKeyState(16)<0,GetAsyncKeyState(18)<0);
-                    if(a!=null) {
-                        if(pressed.Add(key)){
-                            if(key==27||key==32)onRelease[key]=a;
-                            else surface.Dispatcher.BeginInvoke(a,DispatcherPriority.Input);
-                        }
-                        return new IntPtr(1);
-                    }
-                }
+            try
+            {
+                if (code >= 0 && !Active()) Reset();
+                else if (code >= 0 && Intercept(msg, data)) return new IntPtr(1);
             }
-            else if(code>=0){pressed.Clear();onRelease.Clear();}
+            catch (Exception error)
+            {
+                // Never propagate a managed command failure across the native hook.
+                Reset();
+                Trace.TraceWarning("QuickLook keyboard hook: {0}", error.Message);
+            }
             return CallNextHookEx(handle,code,msg,data);
         }
-        public void Dispose() { if(handle!=IntPtr.Zero) UnhookWindowsHookEx(handle); handle=IntPtr.Zero; }
+
+        private bool Active()
+        {
+            return handle != IntPtr.Zero && GetForegroundWindow() == hwnd && surface.IsVisible;
+        }
+
+        private void Queue(Action action)
+        {
+            surface.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => {
+                try { if (Active()) action(); }
+                catch (Exception error) { Trace.TraceWarning("QuickLook command: {0}", error.Message); }
+            }));
+        }
+
+        private bool Intercept(IntPtr msg, IntPtr data)
+        {
+            int key = Marshal.ReadInt32(data);
+            if (msg.ToInt32() == 0x101 || msg.ToInt32() == 0x105)
+            {
+                if (!pressed.Remove(key)) return false;
+                Action release;
+                if (onRelease.TryGetValue(key, out release))
+                {
+                    onRelease.Remove(key);
+                    Queue(release);
+                }
+                return true;
+            }
+            if (pressed.Contains(key)) return true;
+            Action action = command(key, GetAsyncKeyState(17) < 0, GetAsyncKeyState(16) < 0, GetAsyncKeyState(18) < 0);
+            if (action == null) return false;
+            pressed.Add(key);
+            if (key == 27 || key == 32) onRelease[key] = action;
+            else Queue(action);
+            return true;
+        }
+        private void Reset() { pressed.Clear(); onRelease.Clear(); }
+        public void Dispose()
+        {
+            var old = handle;
+            handle = IntPtr.Zero;
+            Reset();
+            if (old != IntPtr.Zero) UnhookWindowsHookEx(old);
+        }
     }
 }

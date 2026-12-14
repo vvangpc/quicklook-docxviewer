@@ -1,69 +1,177 @@
 using System;
-using System.Linq;
 using System.Collections.Generic;
-using System.Xml.Linq;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
+
 namespace QuickLook.Plugin.PatentDocxViewer
 {
+    // Shared definitions are indexed once per document. Only list instances carry
+    // counters: two numIds based on one abstractNum must advance independently.
     internal sealed class Numbering
     {
-        private readonly XElement definitions,styles;
-        private readonly Dictionary<string,int?[]> counts=new Dictionary<string,int?[]>();
-        private static readonly XNamespace W=Package.W;
-        public Numbering(XElement defs,XElement styles) {definitions=defs;this.styles=styles;}
-        internal static int Integer(string s,int fallback) {int v;return int.TryParse(s,out v)?v:fallback;}
-        public IEnumerable<XElement> StyleChain(XElement paragraph)
+        private static readonly XNamespace W = Package.W;
+        private static readonly Regex HeadingName = new Regex(@"(?:heading|标题)\s*([1-4])", RegexOptions.IgnoreCase);
+        private static readonly Regex HeadingId = new Regex(@"^(?:heading|标题)\s*([1-4])$", RegexOptions.IgnoreCase);
+        private static readonly Regex Placeholder = new Regex(@"%([1-9])");
+        private static readonly string[] RomanSymbols = { "M","CM","D","CD","C","XC","L","XL","X","IX","V","IV","I" };
+        private static readonly int[] RomanValues = { 1000,900,500,400,100,90,50,40,10,9,5,4,1 };
+        private readonly Dictionary<string, XElement> styles, instances, definitions;
+        private readonly Dictionary<string, Style> resolved = new Dictionary<string, Style>();
+        private readonly Dictionary<string, Level[]> lists = new Dictionary<string, Level[]>();
+
+        private sealed class Style
         {
-            string id=Package.Val(paragraph.Element(W+"pPr")==null?null:paragraph.Element(W+"pPr").Element(W+"pStyle"));
-            var visited=new HashSet<string>();
-            while(styles!=null && id!="" && visited.Add(id)) {
-                var style=styles.Elements(W+"style").FirstOrDefault(s=>Package.Val(s,"styleId")==id);
-                if(style==null) yield break; yield return style; id=Package.Val(style.Element(W+"basedOn"));
-            }
+            internal int Heading;
+            internal string NumberId, Level;
         }
-        public int Heading(XElement p) {
-            var props=p.Elements(W+"pPr").Concat(StyleChain(p).Elements(W+"pPr"));
-            foreach(var pr in props) {int i=Integer(Package.Val(pr.Element(W+"outlineLvl")),9);if(i<4 && i>=0)return i+1;}
-            foreach(var style in StyleChain(p)){var m=Regex.Match(Package.Val(style.Element(W+"name")),@"(?:heading|标题)\s*([1-4])",RegexOptions.IgnoreCase);if(m.Success)return int.Parse(m.Groups[1].Value);}
-            var styleId=Package.Val(p.Elements(W+"pPr").Elements(W+"pStyle").FirstOrDefault());
-            var standard=Regex.Match(styleId,@"^(?:heading|标题)\s*([1-4])$",RegexOptions.IgnoreCase);
-            if(standard.Success)return int.Parse(standard.Groups[1].Value);
-            return 0;
-        }
-        private static XElement Level(XElement instance,XElement abs,int i) {
-            var ov=instance.Elements(W+"lvlOverride").FirstOrDefault(x=>Package.Val(x,"ilvl")==i.ToString());
-            return (ov==null?null:ov.Element(W+"lvl"))??abs.Elements(W+"lvl").FirstOrDefault(x=>Package.Val(x,"ilvl")==i.ToString());
-        }
-        private static int Start(XElement instance,XElement abs,int i) {
-            var ov=instance.Elements(W+"lvlOverride").FirstOrDefault(x=>Package.Val(x,"ilvl")==i.ToString());
-            return Integer(Package.Val(ov==null?null:ov.Element(W+"startOverride")),Integer(Package.Val(Level(instance,abs,i)==null?null:Level(instance,abs,i).Element(W+"start")),1));
-        }
-        private static string Format(int val,string fmt) {
-            if(fmt=="lowerLetter" || fmt=="upperLetter"){string s="";for(int n=val;n>0;n=(n-1)/26)s=(char)((fmt=="upperLetter"?'A':'a')+(n-1)%26)+s;return s;}
-            if((fmt=="upperRoman"||fmt=="lowerRoman") && val>0 && val<4000) {
-                string s="";string[] symbols={"M","CM","D","CD","C","XC","L","XL","X","IX","V","IV","I"};int[] values={1000,900,500,400,100,90,50,40,10,9,5,4,1};
-                for(int i=0;i<values.Length;i++)while(val>=values[i]){val-=values[i];s+=symbols[i];}return fmt=="lowerRoman"?s.ToLowerInvariant():s;
-            }
-            return fmt=="decimalZero"?val.ToString("00"):val.ToString();
-        }
-        public string Next(XElement p,string mode)
+
+        private sealed class Level
         {
-            if(definitions==null)return "";
-            var pr=p.Element(W+"pPr");
-            if(mode=="original" && pr!=null && pr.Element(W+"pPrChange")!=null)pr=pr.Element(W+"pPrChange").Element(W+"pPr")??pr;
-            var props=new[]{pr}.Concat(StyleChain(p).Select(s=>s.Element(W+"pPr"))).Where(x=>x!=null).Elements(W+"numPr").ToList();
-            string id=Package.Val(props.Elements(W+"numId").FirstOrDefault());
-            int i=Integer(Package.Val(props.Elements(W+"ilvl").FirstOrDefault()),0);
-            if(id==""||id=="0"||i<0||i>8)return "";
-            var instance=definitions.Elements(W+"num").FirstOrDefault(x=>Package.Val(x,"numId")==id);if(instance==null)return "";
-            string aid=Package.Val(instance.Element(W+"abstractNumId"));
-            var abs=definitions.Elements(W+"abstractNum").FirstOrDefault(x=>Package.Val(x,"abstractNumId")==aid);if(abs==null)return "";
-            var lvl=Level(instance,abs,i);if(lvl==null)return "";
-            int?[] state;if(!counts.TryGetValue(id,out state))counts[id]=state=new int?[9];
-            state[i]=state[i].HasValue?state[i]+1:Start(instance,abs,i);
-            for(int j=i+1;j<9;j++){var l=Level(instance,abs,j);if(l!=null && Integer(Package.Val(l.Element(W+"lvlRestart")),j)>i)state[j]=null;}
-            string pattern=Package.Val(lvl.Element(W+"lvlText"));
-            return Regex.Replace(pattern,@"%([1-9])",m=>{int n=int.Parse(m.Groups[1].Value)-1;var l=Level(instance,abs,n);return Format(state[n]??Start(instance,abs,n),Package.Val(l==null?null:l.Element(W+"numFmt")));})+" ";
+            internal string Pattern, Format;
+            internal int Start, Restart;
+            internal int? Current;
+        }
+
+        internal Numbering(XElement numbering, XElement styles)
+        {
+            this.styles = Index(styles, "style", "styleId");
+            instances = Index(numbering, "num", "numId");
+            definitions = Index(numbering, "abstractNum", "abstractNumId");
+        }
+
+        private static Dictionary<string, XElement> Index(XElement root, string tag, string key)
+        {
+            var result = new Dictionary<string, XElement>(StringComparer.Ordinal);
+            if (root != null)
+                foreach (var element in root.Elements(W + tag))
+                {
+                    string id = Package.Val(element, key);
+                    if (id.Length > 0 && !result.ContainsKey(id)) result.Add(id, element);
+                }
+            return result;
+        }
+
+        private static int Integer(string value, int fallback)
+        {
+            int number;
+            return int.TryParse(value, out number) ? number : fallback;
+        }
+
+        private static int Outline(XElement properties)
+        {
+            int level = Integer(Package.Val(properties.Element(W + "outlineLvl")), 9);
+            return level >= 0 && level < 4 ? level + 1 : 0;
+        }
+
+        private static string Value(XElement parent, string name)
+        {
+            var property = parent == null ? null : parent.Element(W + name);
+            return property == null ? null : (string)property.Attribute(W + "val");
+        }
+
+        private Style Inherited(XElement properties)
+        {
+            string id = Package.Val(properties.Element(W + "pStyle"));
+            Style result;
+            if (resolved.TryGetValue(id, out result)) return result;
+            result = new Style();
+            resolved.Add(id, result);
+            var visited = new HashSet<string>();
+            int headingName = 0;
+            XElement style;
+            for (string key = id; styles.TryGetValue(key, out style) && visited.Add(key);
+                key = Package.Val(style.Element(W + "basedOn")))
+            {
+                var props = style.Element(W + "pPr");
+                if (props != null)
+                {
+                    if (result.Heading == 0) result.Heading = Outline(props);
+                    var number = props.Element(W + "numPr");
+                    if (number != null)
+                    {
+                        if (result.NumberId == null) result.NumberId = Value(number, "numId");
+                        if (result.Level == null) result.Level = Value(number, "ilvl");
+                    }
+                }
+                if (headingName == 0)
+                    headingName = Integer(HeadingName.Match(Package.Val(style.Element(W + "name"))).Groups[1].Value, 0);
+            }
+            if (result.Heading == 0)
+                result.Heading = headingName != 0 ? headingName : Integer(HeadingId.Match(id).Groups[1].Value, 0);
+            return result;
+        }
+
+        internal int Heading(XElement properties)
+        {
+            int direct = Outline(properties);
+            return direct != 0 ? direct : Inherited(properties).Heading;
+        }
+
+        private Level[] Levels(string id)
+        {
+            Level[] levels;
+            if (lists.TryGetValue(id, out levels)) return levels;
+            XElement instance, definition;
+            if (!instances.TryGetValue(id, out instance) ||
+                !definitions.TryGetValue(Package.Val(instance.Element(W + "abstractNumId")), out definition)) return null;
+            levels = new Level[9];
+            var overrides = Index(instance, "lvlOverride", "ilvl");
+            var defaults = Index(definition, "lvl", "ilvl");
+            for (int i = 0; i < levels.Length; i++)
+            {
+                XElement ov, level;
+                overrides.TryGetValue(i.ToString(), out ov);
+                level = ov == null ? null : ov.Element(W + "lvl");
+                if (level == null && !defaults.TryGetValue(i.ToString(), out level)) continue;
+                levels[i] = new Level {
+                    Start = Integer(Package.Val(ov == null ? null : ov.Element(W + "startOverride")),
+                        Integer(Package.Val(level.Element(W + "start")), 1)),
+                    Restart = Integer(Package.Val(level.Element(W + "lvlRestart")), i),
+                    Pattern = Package.Val(level.Element(W + "lvlText")),
+                    Format = Package.Val(level.Element(W + "numFmt"))
+                };
+            }
+            lists.Add(id, levels);
+            return levels;
+        }
+
+        internal string Next(XElement properties)
+        {
+            if (instances.Count == 0) return "";
+            var number = properties.Element(W + "numPr");
+            string id = Value(number, "numId") ?? Inherited(properties).NumberId;
+            if (string.IsNullOrEmpty(id) || id == "0") return "";
+            int i = Integer(Value(number, "ilvl") ?? Inherited(properties).Level, 0);
+            if (i < 0 || i > 8) return "";
+            var levels = Levels(id);
+            if (levels == null || levels[i] == null) return "";
+            var current = levels[i];
+            current.Current = current.Current.HasValue ? current.Current.Value + 1 : current.Start;
+            for (int j = i + 1; j < levels.Length; j++)
+                if (levels[j] != null && levels[j].Restart > i) levels[j].Current = null;
+            return Placeholder.Replace(current.Pattern, m => {
+                var level = levels[m.Value[1] - '1'];
+                return level == null ? "1" : Format(level.Current ?? level.Start, level.Format);
+            }) + " ";
+        }
+
+        private static string Format(int value, string format)
+        {
+            if (format == "lowerLetter" || format == "upperLetter")
+            {
+                string letters = "";
+                for (int n = value; n > 0; n = (n - 1) / 26)
+                    letters = (char)((format == "upperLetter" ? 'A' : 'a') + (n - 1) % 26) + letters;
+                return letters;
+            }
+            if ((format == "upperRoman" || format == "lowerRoman") && value > 0 && value < 4000)
+            {
+                string roman = "";
+                for (int i = 0; i < RomanValues.Length; i++)
+                    while (value >= RomanValues[i]) { value -= RomanValues[i]; roman += RomanSymbols[i]; }
+                return format == "lowerRoman" ? roman.ToLowerInvariant() : roman;
+            }
+            return format == "decimalZero" ? value.ToString("00") : value.ToString();
         }
     }
 }

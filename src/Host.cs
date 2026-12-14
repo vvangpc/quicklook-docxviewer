@@ -1,5 +1,4 @@
 using System;
-using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -15,17 +14,19 @@ namespace QuickLook.Plugin.PatentDocxViewer
         private readonly string path;
         private readonly ContextObject context;
         private readonly Plugin owner;
+        private readonly bool conversion;
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
         private WindowKeys keys;
         private ReviewManuscript manuscript;
         private ReviewPane review;
         private bool disposed;
 
-        internal Host(string path, ContextObject context, Plugin owner)
+        internal Host(string path, ContextObject context, Plugin owner, bool conversion)
         {
             this.path = path;
             this.context = context;
             this.owner = owner;
+            this.conversion = conversion;
             Background = Brushes.White;
             TextElement.SetForeground(this, Brushes.Black);
             TextElement.SetFontFamily(this, new FontFamily("Microsoft YaHei UI"));
@@ -59,7 +60,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
         internal async void Start()
         {
-            if (!path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase))
+            if (conversion)
             {
                 ShowConversion();
                 context.IsBusy = false;
@@ -69,6 +70,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
             try
             {
                 var loaded = await Task.Run(() => ReviewReader.Read(path, token), token);
+                PreviewTiming.Mark("read");
                 if (disposed)
                 {
                     loaded.Dispose();
@@ -99,8 +101,10 @@ namespace QuickLook.Plugin.PatentDocxViewer
         private Action Command(int key, bool ctrl, bool shift, bool alt)
         {
             if (disposed) return null;
-            if (!path.EndsWith(".docx", StringComparison.OrdinalIgnoreCase))
+            if (conversion)
                 return ctrl && shift && !alt && key == 68 ? (Action)StartConversion : null;
+            if (review != null && review.FilterOpen)
+                return key == 27 ? (Action)review.CloseFilter : null;
             if (!ctrl && !alt && !shift && (key == 27 || key == 32))
                 return () => { var window = Window.GetWindow(this); if (window != null) window.Close(); };
             if (review != null && ctrl && !shift && !alt && key == 67) return review.CopySelection;
