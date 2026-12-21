@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
@@ -9,6 +8,300 @@ using System.Xml.Linq;
 
 namespace QuickLook.Plugin.PatentDocxViewer
 {
+    internal static class ReviewMarkup
+    {
+        private static readonly XNamespace W = Package.W;
+        private static readonly XNamespace MC = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+        internal static readonly XName AlternateContent = MC + "AlternateContent";
+        private static readonly HashSet<string> Changes = new HashSet<string>(StringComparer.Ordinal) {
+            "ins", "del", "moveFrom", "moveTo", "pPrChange", "rPrChange", "sectPrChange",
+            "tblPrChange", "tblPrExChange", "tblGridChange", "trPrChange", "tcPrChange",
+            "cellIns", "cellDel", "cellMerge", "numberingChange"
+        };
+
+        internal static bool IsChange(string name) { return Changes.Contains(name); }
+        internal static bool IsNormalNote(string type) { return string.IsNullOrEmpty(type) || type == "normal"; }
+        internal static bool IsRemoved(XElement e) { return e.Name == W + "del" || e.Name == W + "moveFrom"; }
+
+        internal static XElement Branch(XElement alternate)
+        {
+            return alternate.Elements(MC + "Choice").FirstOrDefault(choice =>
+                    choice.Descendants().Any(n => n.Name.LocalName == "blip"))
+                ?? alternate.Element(MC + "Fallback") ?? alternate.Elements(MC + "Choice").LastOrDefault();
+        }
+
+        internal static bool IsComment(XElement e)
+        {
+            if (e.Name.Namespace != W) return false;
+            string name = e.Name.LocalName;
+            return name == "commentRangeStart" || name == "commentRangeEnd" || name == "commentReference";
+        }
+
+        internal static string TextValue(XElement e)
+        {
+            if (e.Name == W + "t" || e.Name == Package.M + "t") return e.Value;
+            if (e.Name == W + "tab" || e.Name == W + "ptab") return "\t";
+            if (e.Name == W + "br" || e.Name == W + "cr") return "\n";
+            if (e.Name == W + "noBreakHyphen") return "‑";
+            if (e.Name == W + "softHyphen") return "\u00ad";
+            return null;
+        }
+    }
+
+    internal static class MathContent
+    {
+        private static readonly XNamespace M = Package.M;
+        private static readonly XNamespace W = Package.W;
+
+        private static bool IsMathChange(XElement node)
+        {
+            return ReviewMarkup.IsRemoved(node) || node.Name == W + "ins" || node.Name == W + "moveTo"
+                || node.Name == W + "delText";
+        }
+
+        private static bool HasMathChange(XElement node)
+        {
+            foreach (var child in node.Elements())
+            {
+                if (IsMathChange(child)) return true;
+                if (child.HasElements && HasMathChange(child)) return true;
+            }
+            return false;
+        }
+
+        internal static string RevisionText(XElement formula, bool original = false)
+        {
+            if (!HasMathChange(formula)) return LinearText(formula);
+            var result = new XElement(formula);
+            foreach (var mark in result.Descendants().Where(IsMathChange).Reverse().ToList())
+            {
+                if (mark.Name == W + "delText")
+                {
+                    if (original) mark.Name = W + "t";
+                    else mark.Remove();
+                }
+                else if (ReviewMarkup.IsRemoved(mark) != original) mark.Remove();
+                else mark.ReplaceWith(mark.Nodes().ToList());
+            }
+            return LinearText(result);
+        }
+
+        private static string Property(XElement owner, string name, string fallback)
+        {
+            var props = owner.Element(M + (owner.Name.LocalName + "Pr"));
+            var property = props == null ? null : props.Element(M + name);
+            return property == null ? fallback : (string)property.Attribute(M + "val") ?? fallback;
+        }
+
+        private static string Script(XElement owner, string name, string symbol)
+        {
+            string text = LinearText(owner.Element(M + name));
+            return text.Length == 0 ? "" : symbol + "(" + text + ")";
+        }
+
+        internal static string LinearText(XElement node)
+        {
+            if (node == null) return "";
+            XName name = node.Name;
+            if (name == W + "del" || name == W + "moveFrom" ||
+                name.LocalName.EndsWith("Pr", StringComparison.Ordinal) ||
+                name.LocalName.EndsWith("Change", StringComparison.Ordinal)) return "";
+            if (name == M + "t" || name == W + "t") return node.Value;
+            if (name.Namespace == M)
+            {
+                switch (name.LocalName)
+                {
+                    case "f":
+                        return "(" + LinearText(node.Element(M + "num")) + ")/(" + LinearText(node.Element(M + "den")) + ")";
+                    case "sSub":
+                    case "sSup":
+                    case "sSubSup":
+                    case "sPre":
+                        string operand = LinearText(node.Element(M + "e"));
+                        if (operand.Length > 1) operand = "(" + operand + ")";
+                        string indices = Script(node, "sub", "_") + Script(node, "sup", "^");
+                        return name.LocalName == "sPre" ? indices + operand : operand + indices;
+                    case "rad":
+                        string degree = LinearText(node.Element(M + "deg"));
+                        string radicand = LinearText(node.Element(M + "e"));
+                        return degree.Length == 0 ? "sqrt(" + radicand + ")" : "root(" + degree + "," + radicand + ")";
+                    case "nary":
+                        return Property(node, "chr", "∫") + Script(node, "sub", "_") + Script(node, "sup", "^") +
+                            "(" + LinearText(node.Element(M + "e")) + ")";
+                    case "bar":
+                    case "acc":
+                        return Property(node, "chr", name.LocalName == "bar" ? "¯" : "̂") + "(" + LinearText(node.Element(M + "e")) + ")";
+                    case "d":
+                        return Property(node, "begChr", "(") + string.Join(Property(node, "sepChr", "|"), node.Elements(M + "e").Select(LinearText)) + Property(node, "endChr", ")");
+                    case "mr": return string.Join(", ", node.Elements(M + "e").Select(LinearText));
+                    case "m": return "[" + string.Join("; ", node.Elements(M + "mr").Select(LinearText)) + "]";
+                    case "eqArr": return string.Join("\n", node.Elements(M + "e").Select(LinearText));
+                    case "limLow":
+                    case "limUpp":
+                        return LinearText(node.Element(M + "e")) + Script(node, "lim", name.LocalName == "limLow" ? "_" : "^");
+                }
+            }
+            return string.Concat(node.Elements().Select(LinearText));
+        }
+    }
+
+    internal sealed class ReviewComments
+    {
+        private static readonly XNamespace W = Package.W;
+        private static readonly XNamespace W14 = "http://schemas.microsoft.com/office/word/2010/wordml";
+        private static readonly XNamespace W15 = "http://schemas.microsoft.com/office/word/2012/wordml";
+
+        private readonly Dictionary<string, Comment> comments = new Dictionary<string, Comment>(StringComparer.Ordinal);
+        private readonly HashSet<string> active = new HashSet<string>(StringComparer.Ordinal);
+        private readonly Package package;
+        private readonly CancellationToken cancel;
+        private bool loaded;
+
+        private sealed class Comment
+        {
+            internal string Author, Text;
+            internal bool Resolved;
+            internal Comment Parent;
+            internal ReviewPoint Point;
+            internal readonly List<Comment> Replies = new List<Comment>();
+        }
+
+        internal ReviewComments(Package package, CancellationToken cancel)
+        {
+            this.package = package;
+            this.cancel = cancel;
+        }
+
+        internal bool InRange { get { return active.Count > 0; } }
+        internal void BeginStory() { active.Clear(); }
+
+        private void Load()
+        {
+            loaded = true;
+            var root = package.Xml("word/comments.xml");
+            if (root == null) return;
+            var byParagraph = new Dictionary<string, Comment>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in root.Elements(W + "comment"))
+            {
+                cancel.ThrowIfCancellationRequested();
+                string id = Package.Val(entry, "id");
+                if (id.Length == 0) continue;
+                var comment = new Comment { Author = Package.Val(entry, "author") };
+                var text = new StringBuilder();
+                bool first = true;
+                CollectParagraphs(entry, comment, byParagraph, text, ref first, false);
+                comment.Text = text.ToString();
+                comments[id] = comment;
+            }
+            var extended = package.Xml("word/commentsExtended.xml");
+            if (extended == null) return;
+            foreach (var e in extended.Elements())
+            {
+                cancel.ThrowIfCancellationRequested();
+                Comment reply, parent;
+                if (!byParagraph.TryGetValue((string)e.Attribute(W15 + "paraId") ?? "", out reply)) continue;
+                string done = (string)e.Attribute(W15 + "done");
+                reply.Resolved |= done == "1" || string.Equals(done, "true", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(done, "on", StringComparison.OrdinalIgnoreCase);
+                if (byParagraph.TryGetValue((string)e.Attribute(W15 + "paraIdParent") ?? "", out parent) &&
+                    parent != reply && reply.Parent == null)
+                {
+                    reply.Parent = parent;
+                    parent.Replies.Add(reply);
+                }
+            }
+        }
+
+        private void CollectParagraphs(XElement container, Comment comment, Dictionary<string, Comment> byParagraph,
+            StringBuilder text, ref bool first, bool insideRemoved)
+        {
+            foreach (var child in container.Elements())
+            {
+                bool removed = insideRemoved || ReviewMarkup.IsRemoved(child);
+                if (child.Name == W + "p")
+                {
+                    string paragraphId = (string)child.Attribute(W14 + "paraId");
+                    if (!string.IsNullOrEmpty(paragraphId)) byParagraph[paragraphId] = comment;
+                    if (!removed)
+                    {
+                        if (!first) text.Append('\n');
+                        first = false;
+                        AppendText(child, text);
+                    }
+                    if (child.HasElements) CollectParagraphs(child, comment, byParagraph, text, ref first, removed);
+                }
+                else if (child.HasElements)
+                {
+                    CollectParagraphs(child, comment, byParagraph, text, ref first, removed);
+                }
+            }
+        }
+
+        private void AppendText(XElement container, StringBuilder text)
+        {
+            foreach (var child in container.Elements())
+            {
+                if (ReviewMarkup.IsRemoved(child) || child.Name == W + "p" || child.Name == W + "pPr"
+                    || child.Name == W + "rPr" || child.Name == W + "sdtPr") continue;
+                if (child.Name == Package.M + "oMath") text.Append(MathContent.RevisionText(child));
+                else if (child.Name == ReviewMarkup.AlternateContent)
+                {
+                    var branch = ReviewMarkup.Branch(child);
+                    if (branch != null) AppendText(branch, text);
+                }
+                else if (child.HasElements) AppendText(child, text);
+                else text.Append(ReviewMarkup.TextValue(child));
+            }
+        }
+
+        internal ReviewPoint Mark(XElement mark, int paragraph, int run)
+        {
+            if (!loaded) Load();
+            string id = Package.Val(mark, "id");
+            Comment comment;
+            if (!comments.TryGetValue(id, out comment)) return null;
+            if (mark.Name == W + "commentRangeEnd" && active.Remove(id))
+                comment.Point.EndAt(paragraph, run);
+            if (comment.Point != null) return null;
+            if (mark.Name == W + "commentRangeStart") active.Add(id);
+            if (comment.Parent != null)
+            {
+                var seen = new HashSet<Comment>();
+                while (comment.Parent != null && seen.Add(comment)) comment = comment.Parent;
+            }
+            var point = new ReviewPoint {
+                Kind = "comment", Author = comment.Author,
+                CommentText = comment.Text, Resolved = comment.Resolved, Replies = new List<ReviewReply>()
+            };
+            comment.Point = point;
+            point.Text = ThreadText(comment, point);
+            return point;
+        }
+
+        private string ThreadText(Comment root, ReviewPoint point)
+        {
+            if (root.Replies.Count == 0) return root.Text;
+            var lines = new List<string> { root.Text };
+            var visited = new HashSet<Comment> { root };
+            var pending = new Stack<Comment>();
+            pending.Push(root);
+            while (pending.Count > 0)
+            {
+                cancel.ThrowIfCancellationRequested();
+                var current = pending.Pop();
+                if (current != root)
+                {
+                    current.Point = point;
+                    point.Replies.Add(new ReviewReply { Author = current.Author, Text = current.Text });
+                    lines.Add(current.Author + "：" + current.Text);
+                }
+                for (int i = current.Replies.Count - 1; i >= 0; i--)
+                    if (visited.Add(current.Replies[i])) pending.Push(current.Replies[i]);
+            }
+            return string.Join("\n", lines);
+        }
+    }
+
     internal sealed class ReviewReader
     {
         private static readonly XNamespace W = Package.W;
@@ -18,31 +311,21 @@ namespace QuickLook.Plugin.PatentDocxViewer
         private readonly Numbering numbering;
         private readonly ReviewComments comments;
         private readonly Dictionary<XElement, string> replacements = new Dictionary<XElement, string>();
-        private readonly HashSet<string> headerReferences = new HashSet<string>();
-        private readonly HashSet<string> removedNotes = new HashSet<string>();
-        private readonly HashSet<string> retainedNotes = new HashSet<string>();
+        private readonly HashSet<string> headerReferences = new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<string> removedNotes = new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<string> retainedNotes = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<ZipArchiveEntry, ReviewImage> images = new Dictionary<ZipArchiveEntry, ReviewImage>();
-        private readonly string path;
-        private readonly long fileLength;
-        private readonly DateTime fileWriteTime;
         private string currentPart;
         private ReviewParagraph paragraph;
         private bool joinNext;
         private XElement runProperties;
 
-        private ReviewReader(string path, Package package, CancellationToken cancel)
+        private ReviewReader(Package package, CancellationToken cancel)
         {
             this.package = package;
             this.cancel = cancel;
-            this.path = path;
-            if (path != null)
-            {
-                var file = new FileInfo(path);
-                fileLength = file.Length;
-                fileWriteTime = file.LastWriteTimeUtc;
-            }
             comments = new ReviewComments(package, cancel);
-            numbering = new Numbering(package.Xml("word/numbering.xml"), package.Xml("word/styles.xml"));
+            numbering = new Numbering(package);
         }
 
         public static ReviewManuscript Read(string path, CancellationToken token)
@@ -51,17 +334,17 @@ namespace QuickLook.Plugin.PatentDocxViewer
             var package = new Package(path);
             try
             {
-                var result = ReadPackage(package, path, token);
-                if (result.Media == null) package.Dispose();
+                var result = ReadPackage(package, token);
+                if (result.MediaPackage == null) package.Dispose();
                 return result;
             }
             catch { package.Dispose(); throw; }
         }
 
-        internal static ReviewManuscript ReadPackage(Package package, string path, CancellationToken token)
+        internal static ReviewManuscript ReadPackage(Package package, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            var reader = new ReviewReader(path, package, token);
+            var reader = new ReviewReader(package, token);
             reader.currentPart = Package.MainPart;
             reader.ReadBlocks(package.BodyBlocks(token), false);
             foreach (string part in package.RelatedStories(reader.headerReferences))
@@ -156,7 +439,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
             if (point != null) point.EndAt(book.Paragraphs.Count - 1, paragraph.Runs.Count);
         }
 
-        // Only close the marks opened by this element. Its children own their own extents.
         private void Finish(int first, int limit)
         {
             for (int i = first; i < limit; i++) Finish(book.Points[i]);
@@ -164,7 +446,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
         private void DeleteAt(XElement source, XElement removedContainer = null)
         {
-            // Row and cell change marks live in their properties, outside the deleted content.
             string previous = removedContainer == null ? null : ReadRemoved(removedContainer);
             var point = AddPoint(source, "delete");
             point.Before = previous ?? ReadRemoved(source);
@@ -179,8 +460,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
             return text.ToString();
         }
 
-        // A null destination visits only anchors in nested insertions. Those runs
-        // are absent from the previous version of a deleted row or cell.
         private void AppendRemoved(XElement source, StringBuilder text)
         {
             bool block = false, cell = false;
@@ -196,8 +475,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
                     if (branch != null) AppendRemoved(branch, text);
                 }
                 else if (text == null || e.Name == W + "ins" || e.Name == W + "moveTo"
-                    || (e.Name == W + "tc" && e.Elements(W + "tcPr").Elements(W + "cellIns").Any())
-                    || (e.Name == W + "tr" && e.Elements(W + "trPr").Elements(W + "ins").Any()))
+                    || (e.Name == W + "tc" && HasChildProperty(e, "tcPr", "cellIns"))
+                    || (e.Name == W + "tr" && HasChildProperty(e, "trPr", "ins")))
                 {
                     if (e.HasElements) AppendRemoved(e, null);
                 }
@@ -205,7 +484,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 else if (e.Name.Namespace == W && e.Name.LocalName.EndsWith("Pr", StringComparison.Ordinal)) continue;
                 else if (e.Name.Namespace == Package.M && e.HasElements)
                 {
-                    foreach (var mark in e.Descendants().Where(ReviewMarkup.IsComment)) CommentMark(mark);
+                    VisitFormulaComments(e);
                     text.Append(MathContent.RevisionText(e, true));
                 }
                 else
@@ -227,6 +506,21 @@ namespace QuickLook.Plugin.PatentDocxViewer
             }
         }
 
+        private void VisitFormulaComments(XElement container)
+        {
+            foreach (var child in container.Elements())
+            {
+                if (ReviewMarkup.IsComment(child)) CommentMark(child);
+                else if (child.HasElements) VisitFormulaComments(child);
+            }
+        }
+
+        private static bool HasChildProperty(XElement container, string propName, string markerName)
+        {
+            var props = container.Element(W + propName);
+            return props != null && props.Element(W + markerName) != null;
+        }
+
         private void ReadSectionReferences(XElement section)
         {
             if (section == null) return;
@@ -242,6 +536,55 @@ namespace QuickLook.Plugin.PatentDocxViewer
         {
             var point = comments.Mark(mark, book.Paragraphs.Count - 1, paragraph.Runs.Count);
             if (point != null) AddPoint(point);
+        }
+
+        // Fast direct scan for tracked property changes without LINQ iterator/closure allocations.
+        private void CollectPropertyChanges(XElement parent, Action<XElement> onMatch)
+        {
+            foreach (var child in parent.Elements())
+            {
+                if (child.Name.Namespace == W)
+                {
+                    string local = child.Name.LocalName;
+                    if (local.EndsWith("Change", StringComparison.Ordinal))
+                    {
+                        onMatch(child);
+                        continue;
+                    }
+                    if (local == "cellMerge") onMatch(child);
+                }
+                if (child.HasElements) CollectPropertyChanges(child, onMatch);
+            }
+        }
+
+        private bool AddFormatChanges(XElement props)
+        {
+            bool found = false;
+            CollectPropertyChanges(props, mark => { AddPoint(mark, "format"); found = true; });
+            return found;
+        }
+
+        private static bool HasSurvivingContent(XElement container)
+        {
+            foreach (var child in container.Elements())
+            {
+                if (ReviewMarkup.IsRemoved(child)) continue;
+                if (child.Name == W + "t" || child.Name == Package.M + "t"
+                    || child.Name.LocalName == "blip" || child.Name.LocalName == "imagedata") return true;
+                if (child.HasElements && HasSurvivingContent(child)) return true;
+            }
+            return false;
+        }
+
+        private static bool HasFormulaMarks(XElement container)
+        {
+            foreach (var child in container.Elements())
+            {
+                if (ReviewMarkup.IsComment(child) || (child.Name.Namespace == W && ReviewMarkup.IsChange(child.Name.LocalName)))
+                    return true;
+                if (child.HasElements && HasFormulaMarks(child)) return true;
+            }
+            return false;
         }
 
         private void ReadBlocks(IEnumerable<XElement> blocks, bool changed)
@@ -275,8 +618,11 @@ namespace QuickLook.Plugin.PatentDocxViewer
                     joinNext = false;
                     ReadBlocks(e.Elements(), true);
                     if (start == book.Paragraphs.Count) NewParagraph(false);
-                    var point = new ReviewPoint { Paragraph = start, Run = 0, Kind = e.Name == W + "ins" ? "insert" : "move",
-                        Author = Package.Val(e, "author"), Text = "" };
+                    var point = new ReviewPoint {
+                        Paragraph = start, Run = 0,
+                        Kind = e.Name == W + "ins" ? "insert" : "move",
+                        Author = Package.Val(e, "author"), Text = ""
+                    };
                     Finish(point);
                     book.Points.Add(point);
                 }
@@ -288,25 +634,21 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 }
                 else if (e.Name == W + "tblPr" || e.Name == W + "tblGrid" || e.Name == W + "sectPr")
                 {
-                    if (e.Name == W + "sectPr") ReadSectionReferences(e);
-                    foreach (var mark in PropertyChanges(e))
+                    bool isSection = e.Name == W + "sectPr";
+                    if (isSection) ReadSectionReferences(e);
+                    CollectPropertyChanges(e, mark =>
                     {
-                        if (e.Name != W + "sectPr" || paragraph == null) NewParagraph(e.Name != W + "sectPr");
+                        if (!isSection || paragraph == null) NewParagraph(!isSection);
                         var point = AddPoint(mark, "format");
-                        if (e.Name == W + "sectPr") continue;
-                        if (tableChanges == null) tableChanges = new List<ReviewPoint>();
-                        tableChanges.Add(point);
-                    }
+                        if (!isSection)
+                        {
+                            if (tableChanges == null) tableChanges = new List<ReviewPoint>();
+                            tableChanges.Add(point);
+                        }
+                    });
                 }
             }
             if (tableChanges != null) foreach (var point in tableChanges) Finish(point);
-        }
-
-        private static IEnumerable<XElement> PropertyChanges(XElement props)
-        {
-            return props.Descendants().Where(e => e.Name.Namespace == W && (e.Name.LocalName.EndsWith("Change", StringComparison.Ordinal)
-                || e.Name.LocalName == "cellMerge") && !e.Ancestors().TakeWhile(a => a != props)
-                    .Any(a => a.Name.LocalName.EndsWith("Change", StringComparison.Ordinal)));
         }
 
         private void ReadRow(XElement row, bool changed)
@@ -321,19 +663,15 @@ namespace QuickLook.Plugin.PatentDocxViewer
         {
             int firstMark = book.Points.Count;
             var tableProperties = row.Element(W + "tblPrEx");
-            if (tableProperties != null)
-                foreach (var mark in PropertyChanges(tableProperties)) AddPoint(mark, "format");
+            if (tableProperties != null) AddFormatChanges(tableProperties);
             var props = row.Element(W + "trPr");
             if (props != null)
             {
                 var removed = props.Elements().FirstOrDefault(ReviewMarkup.IsRemoved);
-                if (removed != null)
-                {
-                    DeleteAt(removed, row); return;
-                }
+                if (removed != null) { DeleteAt(removed, row); return; }
                 var added = props.Element(W + "ins");
                 if (added != null) { AddPoint(added, "insert"); changed = true; }
-                foreach (var mark in PropertyChanges(props)) AddPoint(mark, "format");
+                AddFormatChanges(props);
             }
             bool first = true;
             int markLimit = book.Points.Count;
@@ -371,13 +709,10 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 if (cellProps != null)
                 {
                     var del = cellProps.Element(W + "cellDel");
-                    if (del != null)
-                    {
-                        DeleteAt(del, cell); continue;
-                    }
+                    if (del != null) { DeleteAt(del, cell); continue; }
                     var ins = cellProps.Element(W + "cellIns");
                     if (ins != null) { AddPoint(ins, "insert"); cellChanged = true; }
-                    foreach (var mark in PropertyChanges(cellProps)) AddPoint(mark, "format");
+                    AddFormatChanges(cellProps);
                 }
                 bool firstLine = true;
                 int markLimit = book.Points.Count;
@@ -420,21 +755,33 @@ namespace QuickLook.Plugin.PatentDocxViewer
         {
             var props = e.Element(W + "pPr");
             if (props != null) ReadSectionReferences(props.Element(W + "sectPr"));
-            var end = props == null ? null : props.Elements(W + "rPr").Elements().FirstOrDefault(n =>
-                ReviewMarkup.IsRemoved(n) || n.Name == W + "ins" || n.Name == W + "moveTo");
+            XElement end = null;
+            if (props != null)
+            {
+                var pRPr = props.Element(W + "rPr");
+                if (pRPr != null)
+                {
+                    foreach (var n in pRPr.Elements())
+                    {
+                        if (ReviewMarkup.IsRemoved(n) || n.Name == W + "ins" || n.Name == W + "moveTo")
+                        {
+                            end = n;
+                            break;
+                        }
+                    }
+                }
+            }
             bool continuing = joinNext;
             if (!inRow && (!continuing || paragraph == null)) NewParagraph(false);
             joinNext = end != null && ReviewMarkup.IsRemoved(end);
-            bool emptyDeleted = joinNext && !e.Descendants().Any(n => (n.Name == W + "t" || n.Name == Package.M + "t"
-                || n.Name.LocalName == "blip" || n.Name.LocalName == "imagedata") && !n.Ancestors().Any(ReviewMarkup.IsRemoved));
+            bool emptyDeleted = joinNext && !HasSurvivingContent(e);
             if (props != null && (!continuing || inRow))
             {
                 if (!inRow) paragraph.HeadingLevel = numbering.Heading(props);
                 if (!emptyDeleted) AddText(numbering.Next(props), changed);
             }
             int firstMark = book.Points.Count;
-            if (props != null)
-                foreach (var mark in PropertyChanges(props)) AddPoint(mark, "format");
+            if (props != null) AddFormatChanges(props);
             int markLimit = book.Points.Count;
             foreach (var n in e.Elements())
                 if (n != props) Inline(n, changed);
@@ -452,13 +799,10 @@ namespace QuickLook.Plugin.PatentDocxViewer
             else if (emptyDeleted)
             {
                 if (paragraph.Runs.Count == 0) DeleteAt(end);
-                // A wholly removed list item never consumes the next surviving item's number.
                 joinNext = continuing;
             }
         }
 
-        // Only look forward from a deletion. Looking up previous siblings for every
-        // insertion rescans the whole paragraph on LINQ to XML's linked node list.
         private bool PairReplacement(XElement deletion)
         {
             foreach (var other in deletion.ElementsAfterSelf())
@@ -479,8 +823,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
             {
                 var props = e.Element(W + "rPr");
                 int firstMark = book.Points.Count;
-                if (props != null)
-                    foreach (var mark in PropertyChanges(props)) { AddPoint(mark, "format"); changed = true; }
+                if (props != null && AddFormatChanges(props)) changed = true;
                 int markLimit = book.Points.Count;
                 var outerProperties = runProperties;
                 runProperties = props;
@@ -509,8 +852,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
                     change.Before = before;
                 }
                 else change = AddPoint(e, e.Name == W + "moveTo" ? "move" : "insert");
-                // Keep the operand's own notation, before layout adds delimiters from
-                // the surrounding formula (e.g. ")/(" before a new denominator).
                 if (inFormula) change.AfterOverride = MathContent.RevisionText(e);
                 changed = true;
             }
@@ -542,15 +883,13 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
         private void ReadFormula(XElement formula, bool changed)
         {
-            if (!formula.Descendants().Any(n => ReviewMarkup.IsComment(n) || n.Name.Namespace == W && ReviewMarkup.IsChange(n.Name.LocalName)))
+            if (!HasFormulaMarks(formula))
             {
                 AddText(MathContent.LinearText(formula), changed); return;
             }
             string linear = MathContent.RevisionText(formula);
             int start = paragraph.Runs.Count;
             foreach (var child in formula.Elements()) Inline(child, changed, true);
-            // Keep the anchor-bearing runs, adding the operators and delimiters from
-            // the linear form (fractions, roots, exponents and matrices).
             int position = 0;
             for (int i = start; i < paragraph.Runs.Count; i++)
             {
@@ -559,8 +898,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 int offset = linear.IndexOf(run.Text, position, StringComparison.Ordinal);
                 if (offset < 0)
                 {
-                    // Some Office math structures reorder operands. Keep all points
-                    // at the equation and display its complete accepted expression.
                     for (int j = start; j < paragraph.Runs.Count; j++) paragraph.Runs[j].Text = "";
                     AddText(linear, true); return;
                 }
@@ -576,10 +913,10 @@ namespace QuickLook.Plugin.PatentDocxViewer
             string id = (string)image.Attribute(Package.R + (image.Name.LocalName == "blip" ? "embed" : "id"));
             var entry = id == null ? null : package.RelatedEntry(currentPart, id);
             ReviewImage source = null;
-            if (entry != null && entry.Length <= int.MaxValue && !images.TryGetValue(entry, out source))
+            if (entry != null && entry.Length > 0 && entry.Length <= int.MaxValue && !images.TryGetValue(entry, out source))
             {
-                if (book.Media == null) book.Media = new ReviewMediaStore(path, fileLength, fileWriteTime, package);
-                source = new ReviewImage(book.Media, entry);
+                book.MediaPackage = package;
+                source = new ReviewImage(package, entry);
                 images.Add(entry, source);
             }
             var run = new ReviewRun { Source = source, Text = "[图片]", Changed = changed, Commented = comments.InRange };

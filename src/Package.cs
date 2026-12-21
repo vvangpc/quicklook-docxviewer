@@ -8,7 +8,6 @@ using System.Xml.Linq;
 
 namespace QuickLook.Plugin.PatentDocxViewer
 {
-    // One read handle per probe or manuscript. Nothing is cached across file versions.
     internal sealed class Package : IDisposable
     {
         public static readonly XNamespace W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -17,6 +16,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
         internal const string MainPart = "word/document.xml";
 
         private readonly ZipArchive zip;
+        private readonly object ioLock = new object();
+        private bool disposed;
         private readonly Dictionary<string, Dictionary<string, Relationship>> relationships =
             new Dictionary<string, Dictionary<string, Relationship>>(StringComparer.Ordinal);
 
@@ -40,11 +41,10 @@ namespace QuickLook.Plugin.PatentDocxViewer
                     input.Position = 0;
                     input.Read(header, 0, header.Length);
                 }
-                if (BitConverter.ToString(header) == "D0-CF-11-E0-A1-B1-1A-E1")
-                    throw new InvalidDataException(StorageInfo.Encrypted(path)
-                        ? "该文档已加密，请在 Word 中输入密码。" : "文件为旧版复合文档，扩展名与 DOCX 不符。", ex);
-                throw new InvalidDataException(header[0] == 0x50 && header[1] == 0x4b
-                    ? "DOCX 压缩包已损坏，请在 Word 中检查。" : "文件格式与 DOCX 不符。", ex);
+                if (header[0] == 0xd0 && header[1] == 0xcf && header[2] == 0x11 && header[3] == 0xe0 &&
+                    header[4] == 0xa1 && header[5] == 0xb1 && header[6] == 0x1a && header[7] == 0xe1)
+                    throw new InvalidDataException("该文档可能是加密文档或旧版复合格式（.doc），请在 Word 中查看。", ex);
+                throw new InvalidDataException("无法读取 DOCX 压缩包，文件可能已损坏或格式不符。", ex);
             }
             catch { input.Dispose(); throw; }
         }
@@ -61,7 +61,9 @@ namespace QuickLook.Plugin.PatentDocxViewer
             try
             {
                 return XmlReader.Create(stream, new XmlReaderSettings {
-                    CloseInput = true, DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null,
+                    CloseInput = true,
+                    DtdProcessing = DtdProcessing.Prohibit,
+                    XmlResolver = null,
                     MaxCharactersInDocument = 150000000
                 });
             }
@@ -79,38 +81,29 @@ namespace QuickLook.Plugin.PatentDocxViewer
             return e == null ? "" : (string)e.Attribute(W + key) ?? "";
         }
 
-        // The matcher and the full reader must agree about where the main story starts.
-        internal static void MoveToBody(XmlReader reader)
-        {
-            if (reader.IsStartElement("document", W.NamespaceName))
-            {
-                while (reader.Read())
-                    if (reader.Depth == 1 && reader.NodeType == XmlNodeType.Element &&
-                        reader.LocalName == "body" && reader.NamespaceURI == W.NamespaceName) return;
-            }
-            throw new InvalidDataException("主文档缺少正文。");
-        }
-
-        // Keep only the current top-level block's XML alive. Paragraph joins and
-        // comment ranges are maintained by ReviewReader across block boundaries.
         internal IEnumerable<XElement> BodyBlocks(CancellationToken token)
         {
             using (var reader = Reader(MainPart, true))
             {
-                MoveToBody(reader);
-                if (!reader.IsEmptyElement)
+                if (!MoveToBody(reader)) throw new InvalidDataException("主文档缺少正文。");
+                if (reader.IsEmptyElement) yield break;
+                reader.Read();
+                while (!reader.EOF && reader.Depth > 1)
                 {
-                    reader.Read();
-                    while (!reader.EOF && reader.Depth > 1)
-                    {
-                        token.ThrowIfCancellationRequested();
-                        if (reader.NodeType == XmlNodeType.Element) yield return (XElement)XNode.ReadFrom(reader);
-                        else reader.Read();
-                    }
+                    token.ThrowIfCancellationRequested();
+                    if (reader.NodeType == XmlNodeType.Element) yield return (XElement)XNode.ReadFrom(reader);
+                    else reader.Read();
                 }
-                // Finish XML validation, but never treat trailing metadata as body text.
-                while (reader.Read()) token.ThrowIfCancellationRequested();
             }
+        }
+
+        private static bool MoveToBody(XmlReader reader)
+        {
+            if (!reader.IsStartElement("document", W.NamespaceName)) return false;
+            while (reader.Read())
+                if (reader.Depth == 1 && reader.NodeType == XmlNodeType.Element &&
+                    reader.LocalName == "body" && reader.NamespaceURI == W.NamespaceName) return true;
+            return false;
         }
 
         private sealed class Relationship
@@ -124,22 +117,41 @@ namespace QuickLook.Plugin.PatentDocxViewer
             if (relationships.TryGetValue(part, out map)) return map;
             map = new Dictionary<string, Relationship>(StringComparer.Ordinal);
             relationships.Add(part, map);
-            int name = part.LastIndexOf('/') + 1;
-            var xml = Xml(part.Substring(0, name) + "_rels/" + part.Substring(name) + ".rels");
+            int slash = part.LastIndexOf('/') + 1;
+            string dir = part.Substring(0, slash);
+            var xml = Xml(dir + "_rels/" + part.Substring(slash) + ".rels");
             if (xml == null) return map;
-            var origin = new Uri("https://package.invalid/" + part);
             foreach (var rel in xml.Elements())
             {
-                string id = (string)rel.Attribute("Id"), target = (string)rel.Attribute("Target");
-                Uri resolved;
-                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(target) ||
-                    ((string)rel.Attribute("TargetMode") ?? "Internal") != "Internal" ||
-                    !Uri.TryCreate(origin, target, out resolved) || resolved.Scheme != origin.Scheme ||
-                    resolved.Authority != origin.Authority) continue;
-                map[id] = new Relationship { Type = (string)rel.Attribute("Type"),
-                    Target = Uri.UnescapeDataString(resolved.AbsolutePath.TrimStart('/')) };
+                string id = (string)rel.Attribute("Id");
+                string target = (string)rel.Attribute("Target");
+                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(target)) continue;
+                if (string.Equals((string)rel.Attribute("TargetMode"), "External", StringComparison.OrdinalIgnoreCase)) continue;
+                string normalized = NormalizePath(dir, target);
+                if (normalized != null)
+                    map[id] = new Relationship { Type = (string)rel.Attribute("Type"), Target = normalized };
             }
             return map;
+        }
+
+        private static string NormalizePath(string baseDir, string target)
+        {
+            string clean = Uri.UnescapeDataString(target.Replace('\\', '/'));
+            int hash = clean.IndexOf('#');
+            if (hash >= 0) clean = clean.Substring(0, hash);
+            string combined = clean.StartsWith("/", StringComparison.Ordinal) ? clean.Substring(1) : baseDir + clean;
+            var segments = new List<string>();
+            foreach (string segment in combined.Split('/'))
+            {
+                if (segment.Length == 0 || segment == ".") continue;
+                if (segment == "..")
+                {
+                    if (segments.Count == 0) return null;
+                    segments.RemoveAt(segments.Count - 1);
+                }
+                else segments.Add(segment);
+            }
+            return segments.Count == 0 ? null : string.Join("/", segments);
         }
 
         internal ZipArchiveEntry RelatedEntry(string part, string id)
@@ -148,7 +160,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
             return Relationships(part).TryGetValue(id, out rel) ? zip.GetEntry(rel.Target) : null;
         }
 
-        // Only visit headers and footers referenced by a current section.
         internal IEnumerable<string> RelatedStories(HashSet<string> references)
         {
             foreach (string part in new[] { "word/footnotes.xml", "word/endnotes.xml" })
@@ -165,6 +176,39 @@ namespace QuickLook.Plugin.PatentDocxViewer
             }
         }
 
-        public void Dispose() { zip.Dispose(); }
+        internal byte[] ReadEntry(ZipArchiveEntry entry)
+        {
+            lock (ioLock)
+            {
+                if (disposed || entry == null || entry.Length <= 0 || entry.Length > int.MaxValue) return null;
+                try
+                {
+                    var bytes = new byte[(int)entry.Length];
+                    using (var stream = entry.Open())
+                    {
+                        int offset = 0;
+                        while (offset < bytes.Length)
+                        {
+                            int n = stream.Read(bytes, offset, bytes.Length - offset);
+                            if (n == 0) return null;
+                            offset += n;
+                        }
+                    }
+                    return bytes;
+                }
+                catch (IOException) { return null; }
+                catch (InvalidDataException) { return null; }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (ioLock)
+            {
+                if (disposed) return;
+                disposed = true;
+                zip.Dispose();
+            }
+        }
     }
 }

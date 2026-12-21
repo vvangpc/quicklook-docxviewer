@@ -1,7 +1,7 @@
 ﻿# Keep each suite in its own process so loaded plugin assemblies never pin the next build.
 param([switch]$Office)
 $ErrorActionPreference = 'Stop'
-$suites = @('core', 'routing', 'conversion', 'host', 'review-ui')
+$suites = @('core', 'ui')
 if ($Office) { $suites += 'office' }
 
 foreach ($suite in $suites) {

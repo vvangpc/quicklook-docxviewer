@@ -9,7 +9,7 @@ $ql="$env:LOCALAPPDATA\Programs\QuickLook"
 [void][Reflection.Assembly]::LoadFrom("$ql\QuickLook.Common.dll")
 $dll=(Resolve-Path 'dist\QuickLook.Plugin.PatentDocxViewer\QuickLook.Plugin.PatentDocxViewer.dll').Path
 $a=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($dll))
-$ct=$a.GetType('QuickLook.Plugin.PatentDocxViewer.OfficeConversion')
+$ct=$a.GetType('QuickLook.Plugin.PatentDocxViewer.OfficeConverter')
 function StartJobFor([string]$source){$j=[Activator]::CreateInstance($ct,@($source.psobject.BaseObject));$j.Start()}
 function AssertEq($got,$expected,$label){if($got -cne $expected){throw "$label expected <$expected>, got <$got>"};Write-Output "PASS $label"}
 function XmlPart($f,$part){$z=[IO.Compression.ZipFile]::OpenRead($f);try{$r=[IO.StreamReader]::new($z.GetEntry($part).Open());try{[xml]$r.ReadToEnd()}finally{$r.Dispose()}}finally{$z.Dispose()}}

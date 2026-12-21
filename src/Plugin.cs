@@ -1,79 +1,163 @@
 using System;
 using System.IO;
-using System.Windows;
 using System.Reflection;
-using System.Security;
-using System.Xml;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Threading;
 using QuickLook.Common.Plugin;
 
-[assembly: AssemblyVersion("1.26.1214.2")]
+[assembly: AssemblyVersion("1.26.1221.1")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.6.2")]
 namespace QuickLook.Plugin.PatentDocxViewer
 {
     public sealed class Plugin : IViewer
     {
-        private Host host;
-        private static readonly ReviewWarmup Warmup = new ReviewWarmup();
-        public int Priority { get { return 10; } }
-        public void Init()
-        {
-            var app = Application.Current;
-            if (app != null) Warmup.Schedule(app.Dispatcher);
-        }
-        private enum Preview { None, Review, Conversion }
+        private const int DwmTransitionsForcedDisabled = 3;
 
-        private static Preview Classify(string path)
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr handle, int attribute, ref int value, int size);
+
+        private enum PreviewKind { None, Docx, Conversion }
+
+        private Host host;
+        private string preloadPath;
+        private CancellationTokenSource preloadCancel;
+        private Task<ReviewManuscript> preloadTask;
+
+        public int Priority { get { return 10; } }
+
+        public void Init() { }
+
+        private static PreviewKind Classify(string path)
         {
-            if (string.IsNullOrEmpty(path) || Path.GetFileName(path).StartsWith("~$", StringComparison.Ordinal))
-                return Preview.None;
+            if (string.IsNullOrEmpty(path)) return PreviewKind.None;
+            string name = Path.GetFileName(path);
+            if (string.IsNullOrEmpty(name) || name.StartsWith("~$", StringComparison.Ordinal))
+                return PreviewKind.None;
             switch (Path.GetExtension(path).ToLowerInvariant())
             {
-                case ".docx": return Preview.Review;
+                case ".docx": return PreviewKind.Docx;
                 case ".doc":
-                case ".xls": return Preview.Conversion;
-                default: return Preview.None;
+                case ".xls": return PreviewKind.Conversion;
+                default: return PreviewKind.None;
             }
         }
 
         public bool CanHandle(string path)
         {
-            try {
-                var kind = Classify(path);
-                if (kind == Preview.None) return false;
-                Warmup.Cancel();
-                if (kind == Preview.Conversion) return !Directory.Exists(path);
-                PreviewTiming.Mark("probe");
-                bool matched = ReviewProbe.HasReviews(path);
-                PreviewTiming.Mark("probed");
-                return matched;
-            } catch (IOException) { return false; }
-              catch (InvalidDataException) { return false; }
-              catch (UnauthorizedAccessException) { return false; }
-              catch (SecurityException) { return false; }
-              catch (XmlException) { return false; }
-              catch (ArgumentException) { return false; }
-              catch (NotSupportedException) { return false; }
+            try
+            {
+                return Classify(path) != PreviewKind.None && File.Exists(path);
+            }
+            catch
+            {
+                return false;
+            }
         }
+
         public void Prepare(string path, ContextObject context)
         {
-            if (Classify(path) == Preview.Review)
-                ReviewTransition.SkipOpening(context.Source as Window);
-            context.SetPreferredSizeFit(new Size(1180,820),0.92);
+            if (Classify(path) == PreviewKind.Docx)
+            {
+                SkipOpeningTransition(context.Source as Window);
+                StartPreload(Path.GetFullPath(path));
+            }
+            context.SetPreferredSizeFit(new Size(1180, 820), 0.92);
             context.CanResize = true;
             context.FullWindowDragging = false;
             context.TitlebarOverlap = false;
         }
+
         public void View(string path, ContextObject context)
         {
-            PreviewTiming.Mark("view");
-            Cleanup();
+            if (host != null) { host.Dispose(); host = null; }
             var kind = Classify(path);
-            if (kind == Preview.None) throw new NotSupportedException("不支持此文件类型。");
-            host = new Host(Path.GetFullPath(path), context, this, kind == Preview.Conversion);
+            if (kind == PreviewKind.None) throw new NotSupportedException("不支持此文件类型。");
+            string fullPath = Path.GetFullPath(path);
+            host = new Host(fullPath, context, this, kind == PreviewKind.Conversion);
             context.Title = Path.GetFileName(path);
             context.ViewerContent = host;
             host.Start();
         }
-        public void Cleanup() { if (host != null) host.Dispose(); host = null; }
+
+        public void Cleanup()
+        {
+            CancelPreload();
+            if (host != null) { host.Dispose(); host = null; }
+        }
+
+        private void StartPreload(string fullPath)
+        {
+            CancelPreload();
+            preloadPath = fullPath;
+            preloadCancel = new CancellationTokenSource();
+            var token = preloadCancel.Token;
+            preloadTask = Task.Run(() => ReviewReader.Read(fullPath, token), token);
+        }
+
+        internal void TakePreload(string fullPath, out CancellationTokenSource cts, out Task<ReviewManuscript> task)
+        {
+            if (preloadTask != null && string.Equals(preloadPath, fullPath, StringComparison.OrdinalIgnoreCase))
+            {
+                cts = preloadCancel;
+                task = preloadTask;
+                preloadPath = null;
+                preloadCancel = null;
+                preloadTask = null;
+                return;
+            }
+            CancelPreload();
+            cts = new CancellationTokenSource();
+            var token = cts.Token;
+            task = Task.Run(() => ReviewReader.Read(fullPath, token), token);
+        }
+
+        private void CancelPreload()
+        {
+            var cts = preloadCancel;
+            var task = preloadTask;
+            preloadPath = null;
+            preloadCancel = null;
+            preloadTask = null;
+            if (cts != null)
+            {
+                try { cts.Cancel(); }
+                finally { cts.Dispose(); }
+            }
+            if (task != null)
+            {
+                task.ContinueWith(t =>
+                {
+                    if (t.IsFaulted) { var ignored = t.Exception; }
+                    else if (t.Status == TaskStatus.RanToCompletion && t.Result != null) t.Result.Dispose();
+                }, TaskContinuationOptions.ExecuteSynchronously);
+            }
+        }
+
+        private static void SkipOpeningTransition(Window window)
+        {
+            if (window == null || !window.CheckAccess() || window.GetType().FullName != "QuickLook.ViewerWindow" ||
+                window.IsVisible || window.IsLoaded || window.Dispatcher.HasShutdownStarted) return;
+            var helper = new WindowInteropHelper(window);
+            var handle = helper.Handle;
+            if (handle == IntPtr.Zero) return;
+            try
+            {
+                bool applied = false;
+                window.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                {
+                    if (!applied || helper.Handle != handle) return;
+                    int reset = 0;
+                    DwmSetWindowAttribute(handle, DwmTransitionsForcedDisabled, ref reset, sizeof(int));
+                }));
+                int disabled = 1;
+                applied = DwmSetWindowAttribute(handle, DwmTransitionsForcedDisabled, ref disabled, sizeof(int)) == 0;
+            }
+            catch (DllNotFoundException) { }
+            catch (EntryPointNotFoundException) { }
+        }
     }
 }
