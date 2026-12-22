@@ -76,6 +76,27 @@ try {
     Check ($entryCtor.Invoke(@($doc, 0)).Preview) '新部件' 'sidebar replacement preview'
     Check ($entryCtor.Invoke(@($doc, 2)).Preview) '第 2 段 · 此处有删除' 'sidebar deletion preview'
 
+    # 2b. Coalesce fragmented IME insertions, consecutive deletions, and multi-chunk replacements without merging across authors or plain text.
+    $rangeMethod = $reviewText.GetMethod('Range', [Reflection.BindingFlags]'NonPublic,Static')
+    $imeIns = '<w:ins w:author="甲"><w:r><w:t>（</w:t></w:r></w:ins>' +
+        '<w:bookmarkStart w:id="9" w:name="_GoBack"/>' +
+        '<w:ins w:author="甲"><w:r><w:t>位移</w:t></w:r></w:ins>' +
+        '<w:proofErr w:type="gramStart"/>' +
+        '<w:commentRangeStart w:id="0"/><w:ins w:author="甲"><w:r><w:t>传感器</w:t></w:r></w:ins><w:commentRangeEnd w:id="0"/>' +
+        '<w:ins w:author="甲"><w:r><w:t>）</w:t></w:r></w:ins>'
+    $multiReplace = '<w:del w:author="甲"><w:r><w:delText>旧甲</w:delText></w:r></w:del>' +
+        '<w:proofErr w:type="spellStart"/>' +
+        '<w:del w:author="甲"><w:r><w:delText>旧乙</w:delText></w:r></w:del>' +
+        '<w:ins w:author="甲"><w:r><w:t>新甲</w:t></w:r></w:ins>' +
+        '<w:ins w:author="甲"><w:r><w:t>新乙</w:t></w:r></w:ins>'
+    $separate = '<w:ins w:author="甲"><w:r><w:t>甲改</w:t></w:r></w:ins><w:ins w:author="乙"><w:r><w:t>乙改</w:t></w:r></w:ins>' +
+        '<w:r><w:t>，</w:t></w:r><w:ins w:author="乙"><w:r><w:t>乙续</w:t></w:r></w:ins>'
+    $doc = Parse (MakeDoc 'coalesce.docx' "<w:p>$before$imeIns</w:p><w:p>$multiReplace</w:p><w:p>$separate</w:p>" @{'word/comments.xml' = $comments})
+    Check (($doc.Points | ForEach-Object Kind) -join ',') 'insert,comment,replace,insert,insert,insert' 'fragmented IME edits coalesced and boundaries preserved'
+    Check ($rangeMethod.Invoke($null, @($doc, $doc.Points[0], [int]200))) '（位移传感器）' 'merged IME insertion preserves full contiguous text'
+    Check $doc.Points[2].Before '旧甲旧乙' 'consecutive deletions merged into single replacement Before'
+    Check ($entryCtor.Invoke(@($doc, 2)).Preview) '新甲新乙' 'replacement absorbs trailing same-author IME insertions'
+
     # 3. Streaming styles.xml + lazy numbering.xml + cycle safety + overrides.
     $styles = "<w:styles xmlns:w='$w'>
         <w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val='21'/></w:rPr></w:rPrDefault></w:docDefaults>
@@ -125,15 +146,18 @@ try {
     $refs = "<w:sectPr><w:headerReference r:id='head'/></w:sectPr>"
     $rels = "<Relationships><Relationship Id='head' Type='$r/header' Target='headers/head%201.xml'/></Relationships>"
     $drawing = '<w:p><w:r><w:drawing><blip xmlns="urn:img" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="pic"/></w:drawing></w:r></w:p>'
+    $vml = '<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" style="width:36pt;height:15pt"><v:imagedata xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="pic"/></v:shape></w:pict></w:r></w:p>'
     $doc = Parse (MakeDoc 'header-img.docx' "<w:p>$before</w:p>$refs" @{
         'word/_rels/document.xml.rels' = $rels
-        'word/headers/head 1.xml' = "<w:hdr xmlns:w='$w'><w:p>$ins</w:p>$drawing</w:hdr>"
+        'word/headers/head 1.xml' = "<w:hdr xmlns:w='$w'><w:p>$ins</w:p>$drawing$vml</w:hdr>"
         'word/headers/_rels/head 1.xml.rels' = '<Relationships><Relationship Id="pic" Target="../media/icon.png"/></Relationships>'
         'word/media/icon.png' = 'header-png-bytes'
     })
     try {
         Check $doc.Points.Count 1 'header revision read'
         Check ([Text.Encoding]::UTF8.GetString($doc.Paragraphs[2].Runs[0].Source.Read())) 'header-png-bytes' 'header relative image relationship resolved'
+        Check ([int][Math]::Round($doc.Paragraphs[3].Runs[0].ImageWidth)) 48 'VML shape width parsed in px'
+        Check ([int][Math]::Round($doc.Paragraphs[3].Runs[0].ImageHeight)) 20 'VML shape height parsed in px'
     } finally { $doc.Dispose() }
 
     # 5. OfficeConverter target & empty/cancel checks (no COM spawned).

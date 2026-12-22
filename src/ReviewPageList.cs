@@ -5,6 +5,7 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Documents;
@@ -36,12 +37,15 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
     internal sealed class ReviewPageList : ListBox
     {
+        private const int PageCacheLimit = 8;
         [ThreadStatic] private static ControlTemplate pageTemplate;
 
         private readonly HashSet<ReviewPageView> visible = new HashSet<ReviewPageView>();
+        private readonly Dictionary<ReviewPage, ReviewPageView> pageCache = new Dictionary<ReviewPage, ReviewPageView>();
+        private readonly LinkedList<ReviewPage> pageCacheOrder = new LinkedList<ReviewPage>();
         private readonly List<ReviewPage> pages = new List<ReviewPage>();
         private readonly List<ReviewPage> deferred = new List<ReviewPage>();
-        private readonly ReviewImageLoader images = new ReviewImageLoader();
+        private readonly ReviewImageLoader images;
         private readonly DispatcherTimer dragScroll;
         private ScrollViewer scroll;
         private SelectionEnd anchor, focus;
@@ -58,8 +62,11 @@ namespace QuickLook.Plugin.PatentDocxViewer
             internal int Offset;
         }
 
-        internal ReviewPageList(ReviewManuscript book)
+        internal ReviewPageList(ReviewManuscript book) : this(book, new ReviewImageLoader()) { }
+
+        internal ReviewPageList(ReviewManuscript book, ReviewImageLoader images)
         {
+            this.images = images ?? new ReviewImageLoader();
             current = book.Points.Count == 0 ? null : book.Points[0];
             int first = 0;
             var ranges = new ReviewRanges();
@@ -92,6 +99,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
             PreviewMouseLeftButtonDown += BeginSelection;
             PreviewMouseMove += ExtendSelection;
             PreviewMouseLeftButtonUp += EndSelection;
+            LostMouseCapture += (s, e) => StopDrag();
             Unloaded += (s, e) => StopDrag();
             AddHandler(RequestBringIntoViewEvent, new RequestBringIntoViewEventHandler((s, e) =>
             {
@@ -106,6 +114,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
             };
         }
 
+        protected override AutomationPeer OnCreateAutomationPeer() { return null; }
+
         private void OpenAtFirstPoint(object sender, RoutedEventArgs e)
         {
             Loaded -= OpenAtFirstPoint;
@@ -119,8 +129,24 @@ namespace QuickLook.Plugin.PatentDocxViewer
             foreach (var view in visible) view.Highlight(point);
         }
 
+        internal bool TryRevealLoaded(ReviewPoint point)
+        {
+            if (!IsLoaded || point == null || firstTarget != null) return false;
+            var page = pages[point.Paragraph / ReviewPage.Size];
+            if (page.View == null || !page.View.IsArrangeValid) return false;
+            page.View.Reveal(point);
+            Highlight(point);
+            return true;
+        }
+
         internal void Reveal(ReviewPoint point)
         {
+            if (point == null)
+            {
+                Highlight(null);
+                return;
+            }
+            if (TryRevealLoaded(point)) return;
             Highlight(point);
             var page = pages[point.Paragraph / ReviewPage.Size];
             if (!IsLoaded) return;
@@ -142,6 +168,17 @@ namespace QuickLook.Plugin.PatentDocxViewer
             {
                 if (IsLoaded && current == point && page.View != null) page.View.Reveal(point);
             }));
+        }
+
+        internal void Release()
+        {
+            StopDrag();
+            pageCache.Clear();
+            pageCacheOrder.Clear();
+            foreach (var view in visible) view.Page.View = null;
+            visible.Clear();
+            deferred.Clear();
+            ItemsSource = null;
         }
 
         private ScrollViewer ScrollHost
@@ -191,20 +228,59 @@ namespace QuickLook.Plugin.PatentDocxViewer
             Realize((ListBoxItem)element, page);
         }
 
+        private void StoreCachedView(ReviewPage page, ReviewPageView view)
+        {
+            if (pageCache.ContainsKey(page))
+            {
+                pageCacheOrder.Remove(page);
+                pageCache[page] = view;
+            }
+            else
+            {
+                pageCache.Add(page, view);
+            }
+            pageCacheOrder.AddLast(page);
+            while (pageCacheOrder.Count > PageCacheLimit)
+            {
+                var oldest = pageCacheOrder.First.Value;
+                pageCacheOrder.RemoveFirst();
+                pageCache.Remove(oldest);
+            }
+        }
+
+        private ReviewPageView TakeCachedView(ReviewPage page)
+        {
+            ReviewPageView cached;
+            if (!pageCache.TryGetValue(page, out cached)) return null;
+            pageCache.Remove(page);
+            pageCacheOrder.Remove(page);
+            if (cached.Parent == null && VisualTreeHelper.GetParent(cached) == null) return cached;
+            return null;
+        }
+
         private void Realize(ListBoxItem item, ReviewPage page)
         {
-            page.View = new ReviewPageView(page, images, ActualHeight);
-            item.Content = page.View;
-            if (current != null) page.View.Highlight(current);
-            visible.Add(page.View);
-            if (across) SelectIn(page.View);
+            var view = TakeCachedView(page) ?? new ReviewPageView(page, images, ActualHeight);
+            page.View = view;
+            item.Content = view;
+            view.Highlight(current);
+            visible.Add(view);
+            if (across) SelectIn(view);
         }
 
         protected override void ClearContainerForItemOverride(DependencyObject element, object item)
         {
             var page = (ReviewPage)item;
-            visible.Remove(page.View);
-            page.View = null;
+            var view = page.View;
+            var container = element as ListBoxItem;
+            if (container != null) container.Content = null;
+            if (view != null)
+            {
+                if (!view.Selection.IsEmpty) view.Selection.Select(view.Document.ContentStart, view.Document.ContentStart);
+                visible.Remove(view);
+                page.View = null;
+                StoreCachedView(page, view);
+            }
             base.ClearContainerForItemOverride(element, item);
         }
 
@@ -232,23 +308,31 @@ namespace QuickLook.Plugin.PatentDocxViewer
             across = false;
             pressed = cursor;
             moved = false;
-            anchor = Hit(cursor);
-            focus = anchor;
-            dragging = anchor != null && e.ClickCount == 1;
-            if (dragging) dragScroll.Start();
+            anchor = null;
+            focus = null;
+            dragging = e.ClickCount == 1;
         }
 
         private void ExtendSelection(object sender, MouseEventArgs e)
         {
             if (!dragging || e.LeftButton != MouseButtonState.Pressed) return;
             var cursor = e.GetPosition(this);
-            if (OutsideClick(cursor)) moved = true;
+            if (!moved)
+            {
+                if (!OutsideClick(cursor)) return;
+                moved = true;
+                anchor = Hit(pressed);
+                focus = anchor;
+                if (anchor == null) { StopDrag(); return; }
+                dragScroll.Start();
+            }
             Extend(cursor);
             if (across) e.Handled = true;
         }
 
         private void Extend(Point cursor)
         {
+            if (anchor == null) return;
             var hit = Hit(cursor);
             if (hit == null || (!across && hit.Page == anchor.Page)) return;
             if (!across) { across = true; Mouse.Capture(this); }
@@ -286,9 +370,15 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 e.Handled = true;
             }
             StopDrag();
-            var view = anchor.Page.View;
-            if (across || moved || OutsideClick(cursor) || view == null || !view.Selection.IsEmpty) return;
-            ActivateAt(view, TranslatePoint(pressed, view));
+            if (across || moved || OutsideClick(cursor)) return;
+            foreach (var view in visible)
+            {
+                if (!IsAncestorOf(view)) continue;
+                Point inside = TranslatePoint(pressed, view);
+                if (inside.Y < 0 || inside.Y >= view.ActualHeight) continue;
+                if (view.Selection.IsEmpty) ActivateAt(view, inside);
+                return;
+            }
         }
 
         internal void ActivateAt(ReviewPageView view, Point position)
@@ -363,6 +453,9 @@ namespace QuickLook.Plugin.PatentDocxViewer
         private readonly Dictionary<ReviewPoint, Inline> anchors = new Dictionary<ReviewPoint, Inline>();
         private readonly Dictionary<ReviewPoint, Run> notes = new Dictionary<ReviewPoint, Run>();
         private readonly List<Spot> spots = new List<Spot>();
+        private readonly List<Spot> activeSpots = new List<Spot>();
+        private ReviewPoint highlighted;
+        private bool highlightInitialized;
         private Run markedNote;
 
         private sealed class Spot
@@ -397,6 +490,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
             IsInactiveSelectionHighlightEnabled = true;
             IsUndoEnabled = false;
             IsReadOnlyCaretVisible = false;
+            InputMethod.SetIsInputMethodEnabled(this, false);
+            InputMethod.SetIsInputMethodSuspended(this, true);
             BorderThickness = new Thickness(0);
             Background = Brushes.White;
             Foreground = ReviewPalette.Ink;
@@ -418,6 +513,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
             Document = flow;
             AutomationProperties.SetName(this, "正文");
         }
+
+        protected override AutomationPeer OnCreateAutomationPeer() { return null; }
 
         private static string Marker(ReviewPoint point, ReviewRun run)
         {
@@ -450,30 +547,38 @@ namespace QuickLook.Plugin.PatentDocxViewer
             }
         }
 
-        private void AppendParagraph(FlowDocument flow, int p, ref int cursor, ref ReviewRanges ranges)
+        private static Paragraph CreateVisualParagraph(ReviewParagraph data, bool isFirst)
         {
-            var data = Page.Book.Paragraphs[p];
-            var points = Page.Book.Points;
-            int first = cursor;
             var paragraph = new Paragraph { Margin = new Thickness(0, 0, 0, 7), LineHeight = 27 };
             if (data.HeadingLevel > 0)
             {
                 paragraph.FontSize = data.HeadingLevel == 1 ? 21 : 18;
                 paragraph.FontWeight = FontWeights.SemiBold;
-                paragraph.Margin = new Thickness(0, 7, 0, 8);
+                paragraph.Margin = new Thickness(0, isFirst ? 7 : 0, 0, 8);
             }
             if (data.InTable)
             {
                 paragraph.BorderBrush = ReviewPalette.Line;
                 paragraph.BorderThickness = new Thickness(0, 0, 0, 1);
-                paragraph.Padding = new Thickness(4);
+                paragraph.Padding = new Thickness(4, isFirst ? 4 : 0, 4, 4);
             }
+            return paragraph;
+        }
+
+        private void AppendParagraph(FlowDocument flow, int p, ref int cursor, ref ReviewRanges ranges)
+        {
+            var data = Page.Book.Paragraphs[p];
+            var points = Page.Book.Points;
+            int first = cursor;
+            bool allowSplit = data.Runs.Count > 64;
+            var paragraph = CreateVisualParagraph(data, true);
             flow.Blocks.Add(paragraph);
             for (int index = 0; index <= data.Runs.Count; index++)
             {
                 ReviewRun run = index < data.Runs.Count ? data.Runs[index] : null;
                 Inline body = run == null ? null : TextInline(run);
                 long position = ReviewRanges.Position(p, index);
+                bool anchoredToBody = false;
                 while (cursor < points.Count && points[cursor].Paragraph == p && points[cursor].Run == index)
                 {
                     var point = points[cursor++];
@@ -490,9 +595,27 @@ namespace QuickLook.Plugin.PatentDocxViewer
                         Track(sign, position, point, point.Kind != "comment");
                         paragraph.Inlines.Add(sign);
                     }
-                    else anchors.Add(point, body);
+                    else
+                    {
+                        anchors.Add(point, body);
+                        anchoredToBody = true;
+                    }
                 }
                 if (body == null) continue;
+                if (allowSplit && !anchoredToBody && run.Text == "\n" && paragraph.Inlines.Count >= 48)
+                {
+                    var margin = paragraph.Margin;
+                    paragraph.Margin = new Thickness(margin.Left, margin.Top, margin.Right, 0);
+                    if (data.InTable)
+                    {
+                        paragraph.BorderThickness = new Thickness(0);
+                        var pad = paragraph.Padding;
+                        paragraph.Padding = new Thickness(pad.Left, pad.Top, pad.Right, 0);
+                    }
+                    paragraph = CreateVisualParagraph(data, false);
+                    flow.Blocks.Add(paragraph);
+                    continue;
+                }
                 bool edited = ranges.Edited(position), commented = ranges.Commented(position);
                 if (edited || commented)
                 {
@@ -616,17 +739,33 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
         internal void Highlight(ReviewPoint point)
         {
-            foreach (var spot in spots)
+            if (highlightInitialized && ReferenceEquals(highlighted, point)) return;
+            highlightInitialized = true;
+            highlighted = point;
+            for (int i = 0; i < activeSpots.Count; i++)
             {
-                bool selected = point != null && (spot.Marker != null ? spot.Marker == point
-                    : ReviewRanges.Contains(point, spot.Position));
-                if (spot.Selected == selected) continue;
-                spot.Selected = selected;
-                spot.Body.Background = selected ? ReviewPalette.Active : spot.Background;
-                spot.Body.Foreground = selected ? Brushes.White : spot.Foreground;
+                var prev = activeSpots[i];
+                prev.Selected = false;
+                prev.Body.Background = prev.Background;
+                prev.Body.Foreground = prev.Foreground;
             }
+            activeSpots.Clear();
             if (markedNote != null) { markedNote.Background = null; markedNote = null; }
-            if (point != null && notes.TryGetValue(point, out markedNote)) markedNote.Background = ReviewPalette.Comment;
+            if (point == null) return;
+            if (notes.TryGetValue(point, out markedNote)) markedNote.Background = ReviewPalette.Comment;
+            int endParagraph = point.EndParagraph >= point.Paragraph ? point.EndParagraph : point.Paragraph;
+            if (point.Paragraph >= Page.End || endParagraph < Page.Start) return;
+            for (int i = 0; i < spots.Count; i++)
+            {
+                var spot = spots[i];
+                bool selected = spot.Marker != null ? spot.Marker == point
+                    : ReviewRanges.Contains(point, spot.Position);
+                if (!selected) continue;
+                spot.Selected = true;
+                spot.Body.Background = ReviewPalette.Active;
+                spot.Body.Foreground = Brushes.White;
+                activeSpots.Add(spot);
+            }
         }
 
         internal void Reveal(ReviewPoint point)
@@ -641,10 +780,23 @@ namespace QuickLook.Plugin.PatentDocxViewer
     internal sealed class ReviewImageLoader
     {
         private const int WorkerLimit = 2;
-        private readonly Dictionary<ReviewImage, WeakReference> cache = new Dictionary<ReviewImage, WeakReference>();
+        private const int MaxStrongCount = 96;
+        private const long MaxStrongBytes = 48L * 1024 * 1024;
+        private readonly Dictionary<ReviewImage, LinkedListNode<StrongEntry>> strongCache =
+            new Dictionary<ReviewImage, LinkedListNode<StrongEntry>>();
+        private readonly LinkedList<StrongEntry> strongOrder = new LinkedList<StrongEntry>();
+        private readonly Dictionary<ReviewImage, WeakReference> weakCache = new Dictionary<ReviewImage, WeakReference>();
         private readonly Dictionary<ReviewImage, Request> requests = new Dictionary<ReviewImage, Request>();
         private readonly LinkedList<Request> queue = new LinkedList<Request>();
+        private long strongBytes;
         private int workers;
+
+        private sealed class StrongEntry
+        {
+            internal ReviewImage Source;
+            internal BitmapSource Image;
+            internal long Bytes;
+        }
 
         private sealed class Request
         {
@@ -653,14 +805,67 @@ namespace QuickLook.Plugin.PatentDocxViewer
             internal Action<BitmapSource> Ready;
         }
 
+        private void PromoteStrong(ReviewImage source, BitmapSource image)
+        {
+            LinkedListNode<StrongEntry> existing;
+            if (strongCache.TryGetValue(source, out existing))
+            {
+                strongOrder.Remove(existing);
+                strongOrder.AddLast(existing);
+                return;
+            }
+            long bytes = (long)Math.Max(1, image.PixelWidth) * Math.Max(1, image.PixelHeight) * 4L;
+            var entry = new StrongEntry { Source = source, Image = image, Bytes = bytes };
+            var node = strongOrder.AddLast(entry);
+            strongCache.Add(source, node);
+            strongBytes += bytes;
+            while ((strongOrder.Count > MaxStrongCount || strongBytes > MaxStrongBytes) && strongOrder.Count > 1)
+            {
+                var oldest = strongOrder.First;
+                strongOrder.RemoveFirst();
+                strongCache.Remove(oldest.Value.Source);
+                strongBytes -= oldest.Value.Bytes;
+                weakCache[oldest.Value.Source] = new WeakReference(oldest.Value.Image);
+            }
+        }
+
+        internal void Clear()
+        {
+            foreach (var request in requests.Values)
+            {
+                request.Ready = null;
+                request.Node = null;
+            }
+            requests.Clear();
+            queue.Clear();
+            strongCache.Clear();
+            strongOrder.Clear();
+            weakCache.Clear();
+            strongBytes = 0;
+        }
+
         internal Action Subscribe(ReviewImage source, Action<BitmapSource> ready)
         {
+            LinkedListNode<StrongEntry> strongNode;
+            if (strongCache.TryGetValue(source, out strongNode))
+            {
+                strongOrder.Remove(strongNode);
+                strongOrder.AddLast(strongNode);
+                ready(strongNode.Value.Image);
+                return null;
+            }
             WeakReference reference;
-            if (cache.TryGetValue(source, out reference))
+            if (weakCache.TryGetValue(source, out reference))
             {
                 var image = reference.Target as BitmapSource;
-                if (image != null) { ready(image); return null; }
-                cache.Remove(source);
+                if (image != null)
+                {
+                    weakCache.Remove(source);
+                    PromoteStrong(source, image);
+                    ready(image);
+                    return null;
+                }
+                weakCache.Remove(source);
             }
             Request request;
             if (!requests.TryGetValue(source, out request))
@@ -699,7 +904,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
                     var ready = request.Ready;
                     request.Ready = null;
                     if (image == null || ready == null) continue;
-                    cache[source] = new WeakReference(image);
+                    weakCache.Remove(source);
+                    PromoteStrong(source, image);
                     ready(image);
                 }
             }

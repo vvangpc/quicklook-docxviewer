@@ -14,9 +14,12 @@ using System.Text;
 using System.Threading;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using QuickLook.Plugin.PatentDocxViewer;
 
@@ -135,6 +138,99 @@ class Check
         Assert(sidebar.SelectedIndex == 0 && secondEntry.Related, "body click selects primary and highlights overlapping sidebar entry");
     }
 
+    static bool VisualTreeContains(DependencyObject root, object target)
+    {
+        if (root == null) return false;
+        var item = root as ListBoxItem;
+        if (item != null && object.ReferenceEquals(item.Content, target)) return true;
+        int n = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < n; i++)
+            if (VisualTreeContains(VisualTreeHelper.GetChild(root, i), target)) return true;
+        return false;
+    }
+
+    static void FreezePrevention(HwndSource host)
+    {
+        // 1. TSF/UIA isolation, lazy sidebar cache, container Content cleanup, LRU view reuse, and cross-page coalescing.
+        var book = new ReviewManuscript();
+        for (int i = 0; i < 2500; i++)
+        {
+            var p = new ReviewParagraph();
+            p.Runs.Add(new ReviewRun { Text = "第 " + i + " 段正文内容，包含技术特征描述。" });
+            book.Paragraphs.Add(p);
+            if (i % 5 == 0)
+            {
+                book.Points.Add(new ReviewPoint {
+                    Paragraph = i, Run = 0, EndParagraph = i, EndRun = 1,
+                    Kind = (i % 10 == 0) ? "replace" : "comment",
+                    Before = "旧描述", Author = "审阅人", CommentText = "请核实", Text = "请核实"
+                });
+            }
+        }
+        var pane = new ReviewPane(book);
+        host.RootVisual = pane;
+        Layout(pane);
+        var body = (ReviewPageList)FindList(pane, "ReviewBody");
+        var sidebar = FindList(pane, "ReviewSidebar");
+        var pages = body.Items.Cast<ReviewPage>().ToArray();
+        var firstView = pages[0].View;
+        Assert(firstView != null, "freeze check realizes page 0");
+        Assert(UIElementAutomationPeer.CreatePeerForElement(body) == null, "body list suppresses heavy UIA peer");
+        Assert(UIElementAutomationPeer.CreatePeerForElement(sidebar) == null, "sidebar list suppresses heavy UIA peer");
+        Assert(UIElementAutomationPeer.CreatePeerForElement(firstView) == null, "page RichTextBox suppresses DocumentAutomationPeer");
+        Assert(!InputMethod.GetIsInputMethodEnabled(firstView) && InputMethod.GetIsInputMethodSuspended(firstView), "page RichTextBox disables TSF input method");
+
+        // Rapid consecutive jumps across multiple pages within one input tick should coalesce cross-page layout.
+        for (int i = 0; i < 20; i++) pane.Next();
+        int targetPara = book.Points[20].Paragraph;
+        int midPara = book.Points[10].Paragraph;
+        Assert(pages[midPara / ReviewPage.Size].View == null, "rapid cross-page jumps coalesce without realizing intermediate pages");
+        Layout(pane);
+        Assert(pages[targetPara / ReviewPage.Size].View != null && sidebar.SelectedIndex == 20, "coalesced jump lands on final target page");
+        Assert(((ReviewEntries)sidebar.ItemsSource).CachedCount < 50, "sidebar entries remain lazily cached");
+
+        // Jump far away and verify page 0 container Content was cleared (no recycled ListBoxItem leak), then jump back to verify LRU reuse.
+        var goTo = typeof(ReviewPane).GetMethod("GoTo", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        goTo.Invoke(pane, new object[] { 490 });
+        Layout(pane);
+        Assert(pages[0].View == null && !VisualTreeContains(body, firstView), "recycled container clears ListBoxItem.Content without leaking view");
+        goTo.Invoke(pane, new object[] { 0 });
+        Layout(pane);
+        Assert(object.ReferenceEquals(pages[0].View, firstView), "returning to recently visited page reuses LRU cached ReviewPageView");
+        pane.Dispose();
+
+        // 2. Huge multi-line table row splits into multiple visual paragraphs for sub-millisecond highlight switching.
+        var tableBook = new ReviewManuscript();
+        var bigRow = new ReviewParagraph { InTable = true };
+        for (int i = 0; i < 120; i++)
+        {
+            if (i > 0) bigRow.Runs.Add(new ReviewRun { Text = "\n" });
+            bigRow.Runs.Add(new ReviewRun { Text = "表格单元格第 " + i + " 行技术方案说明。", Changed = (i % 15 == 0) });
+            if (i % 15 == 0)
+            {
+                int runIdx = bigRow.Runs.Count - 1;
+                tableBook.Points.Add(new ReviewPoint {
+                    Paragraph = 0, Run = runIdx, EndParagraph = 0, EndRun = runIdx + 1,
+                    Kind = (i % 30 == 0) ? "replace" : "comment",
+                    Before = "旧行文本", Author = "发明人", CommentText = "核对参数", Text = "核对参数"
+                });
+            }
+        }
+        tableBook.Paragraphs.Add(bigRow);
+        var tablePane = new ReviewPane(tableBook);
+        host.RootVisual = tablePane;
+        Layout(tablePane);
+        var tableBody = (ReviewPageList)FindList(tablePane, "ReviewBody");
+        var page0 = (ReviewPage)tableBody.Items[0];
+        Assert(page0.View != null && page0.View.Document.Blocks.Count > 2, "huge multi-line table row splits into multiple visual paragraphs");
+        tablePane.Next();
+        Layout(tablePane);
+        tablePane.Previous();
+        Layout(tablePane);
+        Assert(FindList(tablePane, "ReviewSidebar").SelectedIndex == 0, "same-page highlight switching works on split table row");
+        tablePane.Dispose();
+    }
+
     static void ImageDecoding()
     {
         byte[] pngBytes;
@@ -179,6 +275,7 @@ class Check
                 CleanMode(host);
                 FormatOnlyMode(host);
                 VirtualizationAndSync(host);
+                FreezePrevention(host);
             }
             ImageDecoding();
             return 0;

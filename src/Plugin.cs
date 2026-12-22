@@ -9,7 +9,7 @@ using System.Windows.Interop;
 using System.Windows.Threading;
 using QuickLook.Common.Plugin;
 
-[assembly: AssemblyVersion("1.26.1221.1")]
+[assembly: AssemblyVersion("1.26.1222.1")]
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.6.2")]
 namespace QuickLook.Plugin.PatentDocxViewer
 {

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
@@ -311,6 +312,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
         private readonly Numbering numbering;
         private readonly ReviewComments comments;
         private readonly Dictionary<XElement, string> replacements = new Dictionary<XElement, string>();
+        private readonly Dictionary<XElement, string> pendingDeletions = new Dictionary<XElement, string>();
         private readonly HashSet<string> headerReferences = new HashSet<string>(StringComparer.Ordinal);
         private readonly HashSet<string> removedNotes = new HashSet<string>(StringComparer.Ordinal);
         private readonly HashSet<string> retainedNotes = new HashSet<string>(StringComparer.Ordinal);
@@ -446,9 +448,13 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
         private void DeleteAt(XElement source, XElement removedContainer = null)
         {
-            string previous = removedContainer == null ? null : ReadRemoved(removedContainer);
+            DeleteAtText(source, removedContainer == null ? ReadRemoved(source) : ReadRemoved(removedContainer));
+        }
+
+        private void DeleteAtText(XElement source, string before)
+        {
             var point = AddPoint(source, "delete");
-            point.Before = previous ?? ReadRemoved(source);
+            point.Before = before;
             paragraph.Runs.Add(new ReviewRun());
             Finish(point);
         }
@@ -803,17 +809,64 @@ namespace QuickLook.Plugin.PatentDocxViewer
             }
         }
 
-        private bool PairReplacement(XElement deletion)
+        private static bool IsTransparentInlineMark(XElement e)
         {
-            foreach (var other in deletion.ElementsAfterSelf())
+            if (ReviewMarkup.IsComment(e)) return true;
+            if (e.Name.Namespace != W) return false;
+            switch (e.Name.LocalName)
             {
-                if (ReviewMarkup.IsComment(other) || other.Name == W + "bookmarkStart" || other.Name == W + "bookmarkEnd") continue;
-                if (other.Name != W + "ins" || Package.Val(other, "author") != Package.Val(deletion, "author")
-                    || replacements.ContainsKey(other)) return false;
-                replacements.Add(other, ReadRemoved(deletion));
-                return true;
+                case "bookmarkStart":
+                case "bookmarkEnd":
+                case "proofErr":
+                case "permStart":
+                case "permEnd":
+                case "lastRenderedPageBreak":
+                case "moveFromRangeStart":
+                case "moveFromRangeEnd":
+                case "moveToRangeStart":
+                case "moveToRangeEnd":
+                    return true;
+                default:
+                    return false;
             }
-            return false;
+        }
+
+        private void HandleInlineRemoved(XElement e)
+        {
+            if (e.Name != W + "del")
+            {
+                DeleteAt(e);
+                return;
+            }
+            string prefix;
+            string removed;
+            if (pendingDeletions.TryGetValue(e, out prefix))
+            {
+                pendingDeletions.Remove(e);
+                removed = prefix + ReadRemoved(e);
+            }
+            else
+            {
+                removed = ReadRemoved(e);
+            }
+            string author = Package.Val(e, "author");
+            foreach (var other in e.ElementsAfterSelf())
+            {
+                if (IsTransparentInlineMark(other)) continue;
+                if (other.Name == W + "del" && Package.Val(other, "author") == author && !pendingDeletions.ContainsKey(other))
+                {
+                    pendingDeletions.Add(other, removed);
+                    return;
+                }
+                if (other.Name == W + "ins" && Package.Val(other, "author") == author && !replacements.ContainsKey(other))
+                {
+                    replacements.Add(other, removed);
+                    return;
+                }
+                DeleteAtText(e, removed);
+                return;
+            }
+            DeleteAtText(e, removed);
         }
 
         private void Inline(XElement e, bool changed, bool inFormula = false)
@@ -838,7 +891,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
             if (ReviewMarkup.IsComment(e)) { CommentMark(e); return; }
             if (ReviewMarkup.IsRemoved(e))
             {
-                if (e.Name != W + "del" || !PairReplacement(e)) DeleteAt(e);
+                HandleInlineRemoved(e);
                 return;
             }
             ReviewPoint change = null;
@@ -932,7 +985,64 @@ namespace QuickLook.Plugin.PatentDocxViewer
                     run.ImageHeight = height / 9525.0;
                 }
             }
+            if (run.ImageWidth <= 0 || run.ImageHeight <= 0)
+            {
+                var shape = image.Ancestors().FirstOrDefault(e => e.Name.LocalName == "shape");
+                double width, height;
+                if (shape != null && TryReadVmlSize((string)shape.Attribute("style"), out width, out height))
+                {
+                    run.ImageWidth = width;
+                    run.ImageHeight = height;
+                }
+            }
             paragraph.Runs.Add(run);
+        }
+
+        private static bool TryReadVmlSize(string style, out double width, out double height)
+        {
+            width = 0;
+            height = 0;
+            if (string.IsNullOrEmpty(style)) return false;
+            string[] parts = style.Split(';');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i];
+                int colon = part.IndexOf(':');
+                if (colon <= 0) continue;
+                string key = part.Substring(0, colon).Trim();
+                bool isWidth = string.Equals(key, "width", StringComparison.OrdinalIgnoreCase);
+                bool isHeight = !isWidth && string.Equals(key, "height", StringComparison.OrdinalIgnoreCase);
+                if (!isWidth && !isHeight) continue;
+                double pixels;
+                if (!TryParseCssLength(part.Substring(colon + 1).Trim(), out pixels)) continue;
+                if (isWidth) width = pixels;
+                else height = pixels;
+            }
+            return width > 0 && height > 0;
+        }
+
+        private static bool TryParseCssLength(string value, out double pixels)
+        {
+            pixels = 0;
+            if (string.IsNullOrEmpty(value)) return false;
+            int split = 0;
+            while (split < value.Length)
+            {
+                char c = value[split];
+                if ((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-') split++;
+                else break;
+            }
+            if (split == 0) return false;
+            double number;
+            if (!double.TryParse(value.Substring(0, split), NumberStyles.Float, CultureInfo.InvariantCulture, out number) || number <= 0)
+                return false;
+            string unit = value.Substring(split).Trim().ToLowerInvariant();
+            if (unit.Length == 0 || unit == "px") { pixels = number; return true; }
+            if (unit == "pt") { pixels = number * (96.0 / 72.0); return true; }
+            if (unit == "in") { pixels = number * 96.0; return true; }
+            if (unit == "cm") { pixels = number * (96.0 / 2.54); return true; }
+            if (unit == "mm") { pixels = number * (96.0 / 25.4); return true; }
+            return false;
         }
     }
 }

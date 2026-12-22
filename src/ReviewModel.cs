@@ -50,6 +50,56 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 Points.Clear();
                 Points.AddRange(ordered);
             }
+            MergeContiguousPoints();
+        }
+
+        private void MergeContiguousPoints()
+        {
+            if (Points.Count < 2) return;
+            int write = 0;
+            ReviewPoint active = null;
+            for (int i = 0; i < Points.Count; i++)
+            {
+                var point = Points[i];
+                if (point.Kind == "comment" || point.Kind == "format")
+                {
+                    Points[write++] = point;
+                    continue;
+                }
+                if (active != null && active.Paragraph != point.Paragraph) active = null;
+                if (active != null && TryMergePoint(active, point, Paragraphs[point.Paragraph].Runs))
+                    continue;
+                Points[write++] = point;
+                active = CanExtendPoint(point) ? point : null;
+            }
+            if (write < Points.Count) Points.RemoveRange(write, Points.Count - write);
+        }
+
+        private static bool CanExtendPoint(ReviewPoint point)
+        {
+            if (point.AfterOverride != null) return false;
+            if (point.EndParagraph != point.Paragraph || point.EndRun <= point.Run) return false;
+            return point.Kind == "insert" || point.Kind == "replace" || point.Kind == "move";
+        }
+
+        private static bool TryMergePoint(ReviewPoint active, ReviewPoint next, List<ReviewRun> runs)
+        {
+            if (next.AfterOverride != null) return false;
+            if (!string.Equals(active.Author ?? "", next.Author ?? "", StringComparison.Ordinal)) return false;
+            bool kindMatch = ((active.Kind == "insert" || active.Kind == "replace") && next.Kind == "insert")
+                || (active.Kind == "move" && next.Kind == "move");
+            if (!kindMatch) return false;
+            if (next.EndParagraph < 0)
+                return next.Paragraph == active.Paragraph && next.Run >= active.Run && next.Run <= active.EndRun;
+            if (next.EndParagraph != active.Paragraph || next.EndRun <= next.Run) return false;
+            if (next.Run < active.Run) return false;
+            for (int r = active.EndRun; r < next.Run; r++)
+            {
+                var gap = runs[r];
+                if (!string.IsNullOrEmpty(gap.Text) || gap.Source != null) return false;
+            }
+            if (next.EndRun > active.EndRun) active.EndRun = next.EndRun;
+            return true;
         }
 
         public void Dispose()

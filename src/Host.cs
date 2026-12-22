@@ -149,6 +149,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
             if (lifetime != null) { lifetime.Cancel(); lifetime.Dispose(); }
             lifetime = new CancellationTokenSource();
             var token = lifetime.Token;
+            if (review != null) { review.Dispose(); review = null; }
             Children.Clear();
             context.IsBusy = true;
             AwaitRead(Task.Run(() => ReviewReader.Read(path, token), token));
@@ -161,6 +162,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
                 if (loaded != null) loaded.Dispose();
                 return;
             }
+            if (review != null) { review.Dispose(); review = null; }
             if (manuscript != null) manuscript.Dispose();
             manuscript = loaded;
             review = new ReviewPane(manuscript);
@@ -178,8 +180,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
             catch (Exception error)
             {
                 if (disposed) return;
+                if (review != null) { review.Dispose(); review = null; }
                 if (manuscript != null) { manuscript.Dispose(); manuscript = null; }
-                review = null;
                 var panel = new StackPanel { Margin = new Thickness(28) };
                 panel.Children.Add(MakeLabel(error.GetBaseException().Message));
                 panel.Children.Add(MakeButton("重新加载", Reload));
@@ -273,8 +275,8 @@ namespace QuickLook.Plugin.PatentDocxViewer
             OnUnloaded(null, null);
             Loaded -= OnLoaded;
             Unloaded -= OnUnloaded;
+            if (review != null) { review.Dispose(); review = null; }
             Children.Clear();
-            review = null;
             if (manuscript != null) { manuscript.Dispose(); manuscript = null; }
         }
     }

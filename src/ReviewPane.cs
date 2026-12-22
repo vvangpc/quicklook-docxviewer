@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
+using System.Windows.Automation.Peers;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
@@ -294,8 +295,13 @@ namespace QuickLook.Plugin.PatentDocxViewer
         void IList.Clear() { throw new NotSupportedException(); }
     }
 
-    internal sealed class ReviewPane : DockPanel
+    internal sealed class ReviewPane : DockPanel, IDisposable
     {
+        private sealed class SidebarList : ListBox
+        {
+            protected override AutomationPeer OnCreateAutomationPeer() { return null; }
+        }
+
         [DllImport("user32.dll", SetLastError = true)] private static extern bool OpenClipboard(IntPtr owner);
         [DllImport("user32.dll")] private static extern bool CloseClipboard();
         [DllImport("user32.dll", SetLastError = true)] private static extern bool EmptyClipboard();
@@ -310,6 +316,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
         private readonly ReviewManuscript source;
         private readonly ReviewFilter filter = new ReviewFilter();
+        private readonly ReviewImageLoader images = new ReviewImageLoader();
         private ReviewManuscript manuscript;
         private readonly DockPanel body;
         private ReviewPageList list;
@@ -320,8 +327,9 @@ namespace QuickLook.Plugin.PatentDocxViewer
         private Button filterButton, copyButton;
         private ContextMenu filterMenu;
         private readonly List<ReviewEntry> related = new List<ReviewEntry>();
+        private DispatcherOperation revealOperation;
         private int current, feedback;
-        private bool synchronizing, copying;
+        private bool synchronizing, copying, disposed;
 
         public ReviewPane(ReviewManuscript source)
         {
@@ -334,7 +342,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
             if (source.Points.Count == 0)
             {
                 manuscript = source;
-                list = new ReviewPageList(manuscript);
+                list = new ReviewPageList(manuscript, images);
                 AutomationProperties.SetAutomationId(list, "ReviewBody");
                 Children.Add(list);
                 return;
@@ -404,13 +412,15 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
         private void ApplyFilter()
         {
+            CancelReveal();
             manuscript = filter.Apply(source);
             if (list != null)
             {
                 list.PointsClicked -= BodyClicked;
                 body.Children.Remove(list);
+                list.Release();
             }
-            list = new ReviewPageList(manuscript);
+            list = new ReviewPageList(manuscript, images);
             list.PointsClicked += BodyClicked;
             AutomationProperties.SetAutomationId(list, "ReviewBody");
             body.Children.Add(list);
@@ -468,11 +478,51 @@ namespace QuickLook.Plugin.PatentDocxViewer
             RefreshNavigation();
         }
 
+        private void CancelReveal()
+        {
+            if (revealOperation != null)
+            {
+                revealOperation.Abort();
+                revealOperation = null;
+            }
+        }
+
+        private void FlushReveal()
+        {
+            revealOperation = null;
+            if (disposed || list == null || current < 0 || current >= manuscript.Points.Count) return;
+            list.Reveal(manuscript.Points[current]);
+        }
+
         private void GoTo(int target)
         {
-            if (synchronizing || target < 0 || target >= manuscript.Points.Count) return;
+            if (synchronizing || disposed || target < 0 || target >= manuscript.Points.Count) return;
             SelectEntry(target);
-            if (current >= 0) list.Reveal(manuscript.Points[current]);
+            if (current < 0 || list == null) return;
+            var point = manuscript.Points[current];
+            if (list.TryRevealLoaded(point))
+            {
+                CancelReveal();
+                return;
+            }
+            list.Highlight(point);
+            if (revealOperation == null)
+                revealOperation = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(FlushReveal));
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            CancelReveal();
+            CloseFilter();
+            if (list != null)
+            {
+                list.PointsClicked -= BodyClicked;
+                list.Release();
+                list = null;
+            }
+            images.Clear();
         }
 
         private void BodyClicked(List<ReviewPoint> points)
@@ -581,7 +631,7 @@ namespace QuickLook.Plugin.PatentDocxViewer
 
         private ListBox CreateSidebar()
         {
-            var entries = new ListBox {
+            var entries = new SidebarList {
                 Background = Brushes.Transparent, BorderThickness = new Thickness(0),
                 ItemTemplate = rowTemplate ?? (rowTemplate = SidebarTemplate()),
                 ItemContainerStyle = rowStyle ?? (rowStyle = SidebarRowStyle())
@@ -731,10 +781,6 @@ namespace QuickLook.Plugin.PatentDocxViewer
             border.AppendChild(new FrameworkElementFactory(typeof(ContentPresenter)));
 
             var style = new Style(typeof(ListBoxItem));
-            var spokenName = new MultiBinding { StringFormat = "{0}，{1}" };
-            spokenName.Bindings.Add(new Binding("Label"));
-            spokenName.Bindings.Add(new Binding("Preview"));
-            style.Setters.Add(new Setter(AutomationProperties.NameProperty, spokenName));
             style.Setters.Add(new Setter(Control.TemplateProperty, new ControlTemplate(typeof(ListBoxItem)) { VisualTree = border }));
             style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
             style.Setters.Add(new Setter(Control.BorderBrushProperty, Brushes.Transparent));
